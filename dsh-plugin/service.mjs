@@ -503,7 +503,9 @@ export function createHprofService(runtime, options = {}) {
         const generatedAt = new Date().toISOString()
         const markdown = `> Generated ${generatedAt} · dump ${dumpId}\n\n${original}${renderFindings(recorded)}`
         if (params.format === 'html') {
-          const target = report.path.replace(/\.md$/i, '') + '.html'
+          const target = /\.html$/i.test(report.path)
+            ? report.path
+            : `${report.path.replace(/\.md$/i, '')}.html`
           const html = renderReportHtml(markdown, report)
           await fs.writeFile(target, html, 'utf8')
           return {
