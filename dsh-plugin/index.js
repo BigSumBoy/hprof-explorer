@@ -593,6 +593,11 @@ export function createApiHandler(runtime, options = {}) {
         ))
         return
       }
+      if (req.method === 'POST' && route === '/pick-file') {
+        const picked = await pickHprofFile()
+        sendJson(res, 200, picked === null ? { cancelled: true } : { path: picked })
+        return
+      }
       if (req.method === 'POST' && route === '/open') {
         const body = await readJsonBody(req)
         const opened = await runtime.open(String(body.path ?? ''))
@@ -650,6 +655,79 @@ export function createApiHandler(runtime, options = {}) {
       sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
     }
   }
+}
+
+let filePickerActive = false
+
+/**
+ * Open the host OS file chooser for one extracted HPROF file.
+ * Returns null when the operator cancels. The chooser runs on the Host machine,
+ * which is the same machine as the Web UI in the supported local setup.
+ */
+async function pickHprofFile() {
+  if (filePickerActive) throw new Error('a file picker is already open')
+  filePickerActive = true
+  try {
+    if (process.platform === 'win32') {
+      const script = [
+        '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
+        "$dialog.Title = 'Select HPROF dump'",
+        "$dialog.Filter = 'HPROF files (*.hprof)|*.hprof|All files (*.*)|*.*'",
+        '$dialog.CheckFileExists = $true',
+        '$dialog.Multiselect = $false',
+        'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.FileName) }',
+      ].join('; ')
+      const encoded = Buffer.from(script, 'utf16le').toString('base64')
+      const output = await runFileDialog('powershell.exe', ['-NoProfile', '-STA', '-EncodedCommand', encoded])
+      return output === '' ? null : output
+    }
+    if (process.platform === 'darwin') {
+      const script = 'set f to choose file with prompt "Select HPROF dump" of type {"hprof"}; POSIX path of f'
+      return normalizePickedPath(await runFileDialog('osascript', ['-e', script]))
+    }
+    const output = await runFileDialog('zenity', [
+      '--file-selection',
+      '--title=Select HPROF dump',
+      '--file-filter=HPROF files (*.hprof) | *.hprof',
+      '--file-filter=All files | *',
+    ])
+    return normalizePickedPath(output)
+  } finally {
+    filePickerActive = false
+  }
+}
+
+function normalizePickedPath(value) {
+  const picked = String(value ?? '').trim()
+  return picked === '' ? null : picked
+}
+
+function runFileDialog(command, args, timeoutMs = 10 * 60_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('file picker timed out'))
+    }, timeoutMs)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4_000) })
+    child.once('error', (error) => {
+      clearTimeout(timer)
+      reject(new Error(`cannot open the file picker: ${error.message}`))
+    })
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      if (code === 0) resolve(stdout)
+      else if (code === 1 && process.platform !== 'win32') resolve('')
+      else reject(new Error(`file picker failed (code ${code})${stderr === '' ? '' : `: ${stderr}`}`))
+    })
+  })
 }
 
 function paramsFromQuery(searchParams) {

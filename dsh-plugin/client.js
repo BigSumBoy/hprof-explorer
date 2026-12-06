@@ -2570,6 +2570,24 @@ window.__ModuleLoader__.load({
         }
       }, [activeDumpId])
 
+      async function pickAndOpen() {
+        if (busy) return
+        setBusy(true)
+        setError('')
+        setNotice('')
+        try {
+          const picked = await api('/pick-file', { method: 'POST', body: {} })
+          if (picked?.path) {
+            setPathInput(picked.path)
+            await openDump(picked.path)
+          }
+        } catch (cause) {
+          setError(String(cause?.message ?? cause))
+        } finally {
+          setBusy(false)
+        }
+      }
+
       async function openDump(pathOverride) {
         const target = (typeof pathOverride === 'string' ? pathOverride : pathInput).trim()
         if (target === '') {
@@ -2881,6 +2899,7 @@ window.__ModuleLoader__.load({
             onChange: (event) => setPathInput(event.target.value),
             onKeyDown: (event) => { if (event.key === 'Enter') void openDump() },
           }),
+          h(Btn, { onClick: () => { void pickAndOpen() }, disabled: busy }, '选择并打开…'),
           h(Btn, { primary: true, onClick: () => { void openDump() }, disabled: busy }, busy ? '处理中…' : '打开'),
           h('span', { style: { flex: '1 1 24px' } }),
           h(Btn, { onClick: () => { void refresh() }, disabled: busy }, '刷新'),

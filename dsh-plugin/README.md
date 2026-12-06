@@ -227,6 +227,19 @@ return { total: stats.totalObjects, groups: paths.groups.length }
 - 左侧栏 **HPROF** 图标打开主工作区；
 - 输入框下方的 **HPROF** 按钮现在也直接打开工作区。
 
+### 选择文件
+
+路径输入框右边有 **「选择并打开…」**：
+
+- 点击后打开 Host 本机的系统文件选择器；
+- 只列 `.hprof`（也可切到 All files）；
+- 选中后自动打开并解析，不需要再粘贴路径。
+
+文件选择器运行在 **Host 机器**上，不是浏览器沙箱：
+
+- 本机 DSH：看到的就是浏览器这台机器；
+- 浏览器连接远程 Host：对话框出现在远程 Host，不是浏览器所在电脑。
+
 **面板模型**：主面板是 `main` 的 keyed 条目 `hprof`，由 `ctx.layout.selectPanel('hprof')` 选中，`selectPanel(null)` 返回对话；它不属于右侧栏 tab 的地址模型，`activePanelId` 是布局状态。右侧栏 tab 仍然保留，作为快速并排视图（有自己的紧凑对话面板）。
 
 ## 右侧栏 tab
@@ -276,8 +289,8 @@ tab 内布局：
 
 | 方法 | 路径 |
 |---|---|
-| GET | `/dumps`、`/summary`、`/classes`、`/instances`、`/object`、`/path`、`/classpaths`、`/retained`、`/domtree`、`/strings`、`/roots`、`/referrers`、`/diff` |
-| POST | `/open`、`/close`、`/report` |
+| GET | `/dumps`、`/summary`、`/classes`、`/instances`、`/object`、`/path`、`/classpaths`、`/retained`、`/retained-classes`、`/leaks`、`/domtree`、`/strings`、`/roots`、`/referrers`、`/references`、`/diff` |
+| POST | `/open`、`/close`、`/pick-file`、`/retained-set`、`/report` |
 
 ## 开发时重载
 
