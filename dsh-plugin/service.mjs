@@ -122,6 +122,8 @@ function compactClassPaths(result, page, size) {
   const groupOffset = result.groupOffset ?? page * size
   return {
     className: result.className,
+    allPaths: result.allPaths === true,
+    sampled: result.sampled === true,
     groupCount: result.groupCount,
     totalObjects: result.totalObjects,
     scanned: result.scanned,

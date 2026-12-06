@@ -220,6 +220,12 @@ try {
     params: { class_id: surface.id, page: 0, size: 5 },
   })
   assert.equal(apiClassPaths.groups.length, 5)
+  const apiAllPaths = await call('hprof_api', {
+    op: 'paths.class',
+    params: { class_id: target.id, all_paths: true, sample_limit: 20, paths_per_object: 2 },
+  })
+  assert.equal(apiAllPaths.allPaths, true)
+  assert.ok(apiAllPaths.groupCount >= 0)
   const apiClasses = await call('hprof_api', {
     op: 'query.classes',
     params: { offset: 5, limit: 5 },

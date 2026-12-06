@@ -1554,8 +1554,8 @@ export class HprofIndex {
     const key = kind === 'primitive' ? `p:${id}` : `c:${id}`;
     const ids = this.members.get(key) ?? [];
     const className = kind === 'primitive' ? primName(id) : this.className(id);
-    const limitObjects = Math.max(1, Math.min(1000, Number(options.limitObjects) || 200));
-    const pathsPerObject = Math.max(1, Math.min(20, Number(options.pathsPerObject) || 5));
+    const limitObjects = Math.max(1, Math.min(200, Number(options.limitObjects) || 50));
+    const pathsPerObject = Math.max(1, Math.min(10, Number(options.pathsPerObject) || 3));
     const groups = new Map();
     let scanned = 0;
     let sampled = false;
@@ -1567,7 +1567,8 @@ export class HprofIndex {
       const result = this.pathsToRoot(objectId, {
         weak: options.weak === true,
         limit: pathsPerObject,
-        maxDepth: 64,
+        maxDepth: 32,
+        maxExpanded: 20_000,
       });
       if (result === null || result.found !== true) continue;
       scanned++;
@@ -1615,6 +1616,7 @@ export class HprofIndex {
     if (!revStart || !revSource) return { found: false, path: [], paths: [], includeWeak }
     const maxPaths = Math.max(1, Math.min(200, Number(options.limit) || 50))
     const maxDepth = Math.max(2, Math.min(128, Number(options.maxDepth) || 64))
+    const maxExpanded = Math.max(1000, Math.min(500_000, Number(options.maxExpanded) || 500_000))
     const excludeClasses = new Set((options.excludeClasses ?? []).map((value) => String(value).toLowerCase()))
     const excludeFields = new Set((options.excludeFields ?? []).map((value) => String(value).toLowerCase()))
     const found = []
@@ -1623,7 +1625,7 @@ export class HprofIndex {
     let expanded = 0
     let truncated = false
     const walk = (v) => {
-      if (found.length >= maxPaths || path.length > maxDepth || expanded++ > 500_000) {
+      if (found.length >= maxPaths || path.length > maxDepth || expanded++ > maxExpanded) {
         truncated = true
         return
       }
