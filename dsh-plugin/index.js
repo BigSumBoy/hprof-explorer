@@ -611,12 +611,22 @@ export function createApiHandler(runtime, options = {}) {
       }
       if (req.method === 'POST' && route === '/archive/extract') {
         const body = await readJsonBody(req)
-        sendJson(res, 200, await extractHprofArchive(
-          String(body.path ?? ''),
-          String(body.entry ?? ''),
-          body.out_dir === undefined ? undefined : String(body.out_dir),
-          body.overwrite === true,
-        ))
+        sendJson(res, 200, startArchiveJob(body))
+        return
+      }
+      if (req.method === 'GET' && route === '/archive/job') {
+        const id = url.searchParams.get('job_id') ?? ''
+        const job = extractionJobs.get(id)
+        if (job === undefined) {
+          sendJson(res, 404, { error: 'extraction job not found' })
+          return
+        }
+        sendJson(res, 200, publicArchiveJob(job))
+        return
+      }
+      if (req.method === 'POST' && route === '/archive/cancel') {
+        const body = await readJsonBody(req)
+        sendJson(res, 200, cancelArchiveJob(String(body.job_id ?? '')))
         return
       }
       if (req.method === 'POST' && route === '/pick-file') {
@@ -698,6 +708,72 @@ let filePickerActive = false
  * Returns null when the operator cancels. The chooser runs on the Host machine,
  * which is the same machine as the Web UI in the supported local setup.
  */
+const extractionJobs = new Map()
+
+function startArchiveJob(params) {
+  const id = randomUUID()
+  const controller = new AbortController()
+  const job = {
+    id,
+    state: 'running',
+    progress: 0,
+    path: null,
+    error: '',
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    controller,
+  }
+  extractionJobs.set(id, job)
+  const cleanup = setTimeout(() => {
+    if (job.state === 'running') controller.abort()
+    extractionJobs.delete(id)
+  }, 10 * 60_000)
+  extractHprofArchive(
+    String(params.path ?? ''),
+    String(params.entry ?? ''),
+    params.out_dir === undefined ? undefined : String(params.out_dir),
+    params.overwrite === true,
+    {
+      signal: controller.signal,
+      onProgress: (progress) => {
+        job.progress = progress
+        job.updatedAt = new Date().toISOString()
+      },
+    },
+  ).then((result) => {
+    job.state = 'done'
+    job.progress = 100
+    job.path = result.path
+    job.updatedAt = new Date().toISOString()
+  }).catch((error) => {
+    job.state = controller.signal.aborted ? 'cancelled' : 'error'
+    job.error = error instanceof Error ? error.message : String(error)
+    job.updatedAt = new Date().toISOString()
+  }).finally(() => {
+    clearTimeout(cleanup)
+  })
+  return { job_id: id }
+}
+
+function publicArchiveJob(job) {
+  return {
+    job_id: job.id,
+    state: job.state,
+    progress: job.progress,
+    path: job.path,
+    error: job.error,
+    startedAt: job.startedAt,
+    updatedAt: job.updatedAt,
+  }
+}
+
+function cancelArchiveJob(id) {
+  const job = extractionJobs.get(id)
+  if (job === undefined) throw new Error('extraction job not found')
+  if (job.state === 'running') job.controller.abort()
+  return publicArchiveJob(job)
+}
+
 async function pickHprofFile() {
   if (filePickerActive) throw new Error('a file picker is already open')
   filePickerActive = true
@@ -829,7 +905,7 @@ async function listHprofArchive(archivePath) {
   }
 }
 
-async function extractHprofArchive(archivePath, entryName, outDir, overwrite = false) {
+async function extractHprofArchive(archivePath, entryName, outDir, overwrite = false, options = {}) {
   const absolute = path.resolve(archivePath)
   const listing = await listHprofArchive(absolute)
   const entry = listing.entries.find((item) => item.name === entryName)
@@ -838,36 +914,55 @@ async function extractHprofArchive(archivePath, entryName, outDir, overwrite = f
   const target = path.join(targetDir, entry.basename)
   if (fs.existsSync(target) && overwrite !== true) throw new Error(`target already exists: ${target}`)
   await fs.promises.mkdir(targetDir, { recursive: true })
-  if (/\.(tar\.gz|tgz)$/i.test(absolute)) {
-    const strip = Math.max(0, entry.name.split('/').length - 1)
-    await runFileDialog('tar', ['-xzf', absolute, '-C', targetDir, `--strip-components=${strip}`, entry.name], 10 * 60_000)
+  if (fs.existsSync(target)) fs.rmSync(target, { force: true })
+  const signal = options.signal
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null
+  onProgress?.(0)
+  const progressTimer = onProgress === null || !Number.isFinite(entry.size) || entry.size <= 0
+    ? null
+    : setInterval(() => {
+      try {
+        onProgress(Math.min(99, Math.round((fs.statSync(target).size / entry.size) * 100)))
+      } catch {
+        // The extraction process may not have created the target yet.
+      }
+    }, 200)
+  try {
+    if (/\.(tar\.gz|tgz)$/i.test(absolute)) {
+      const strip = Math.max(0, entry.name.split('/').length - 1)
+      await runFileDialog('tar', ['-xzf', absolute, '-C', targetDir, `--strip-components=${strip}`, entry.name], 10 * 60_000, undefined, signal)
+    } else if (process.platform === 'win32') {
+      const script = [
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:HPROF_ZIP)',
+        '$entry = $zip.GetEntry($env:HPROF_ENTRY)',
+        'if ($null -eq $entry) { $zip.Dispose(); exit 2 }',
+        '$overwrite = $env:HPROF_OVERWRITE -eq "1"',
+        '[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:HPROF_DEST, $overwrite)',
+        '$zip.Dispose()',
+      ].join('; ')
+      await runPowerShellScript(script, {
+        HPROF_ZIP: absolute,
+        HPROF_ENTRY: entry.name,
+        HPROF_DEST: target,
+        HPROF_OVERWRITE: overwrite === true ? '1' : '0',
+      }, 10 * 60_000, signal)
+    } else {
+      await runFileDialog('unzip', ['-j', '-o', absolute, entry.name, '-d', targetDir], 10 * 60_000, undefined, signal)
+    }
+    onProgress?.(100)
     return { path: target, archive: absolute, entry: entry.name, dir: targetDir }
+  } catch (error) {
+    if (signal?.aborted === true) fs.rmSync(target, { force: true })
+    throw error
+  } finally {
+    if (progressTimer !== null) clearInterval(progressTimer)
   }
-  if (process.platform === 'win32') {
-    const script = [
-      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-      '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:HPROF_ZIP)',
-      '$entry = $zip.GetEntry($env:HPROF_ENTRY)',
-      'if ($null -eq $entry) { $zip.Dispose(); exit 2 }',
-      '$overwrite = $env:HPROF_OVERWRITE -eq "1"',
-      '[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:HPROF_DEST, $overwrite)',
-      '$zip.Dispose()',
-    ].join('; ')
-    await runPowerShellScript(script, {
-      HPROF_ZIP: absolute,
-      HPROF_ENTRY: entry.name,
-      HPROF_DEST: target,
-      HPROF_OVERWRITE: overwrite === true ? '1' : '0',
-    }, 10 * 60_000)
-  } else {
-    await runFileDialog('unzip', ['-j', '-o', absolute, entry.name, '-d', targetDir], 10 * 60_000)
-  }
-  return { path: target, archive: absolute, entry: entry.name, dir: targetDir }
 }
 
-function runPowerShellScript(script, env, timeoutMs = 2 * 60_000) {
+function runPowerShellScript(script, env, timeoutMs = 2 * 60_000, signal = undefined) {
   const encoded = Buffer.from(script, 'utf16le').toString('base64')
-  return runFileDialog('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], timeoutMs, env)
+  return runFileDialog('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], timeoutMs, env, signal)
 }
 
 function normalizePickedPath(value) {
@@ -875,8 +970,12 @@ function normalizePickedPath(value) {
   return picked === '' ? null : picked
 }
 
-function runFileDialog(command, args, timeoutMs = 10 * 60_000, env = undefined) {
+function runFileDialog(command, args, timeoutMs = 10 * 60_000, env = undefined, signal = undefined) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(new Error('operation was cancelled'))
+      return
+    }
     const child = spawn(command, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -884,23 +983,32 @@ function runFileDialog(command, args, timeoutMs = 10 * 60_000, env = undefined) 
     })
     let stdout = ''
     let stderr = ''
+    let settled = false
     const timer = setTimeout(() => {
       child.kill()
-      reject(new Error('file picker timed out'))
+      finish(reject, new Error('file picker timed out'))
     }, timeoutMs)
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+      fn(value)
+    }
+    const onAbort = () => {
+      child.kill()
+      finish(reject, new Error('operation was cancelled'))
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4_000) })
-    child.once('error', (error) => {
-      clearTimeout(timer)
-      reject(new Error(`cannot open the file picker: ${error.message}`))
-    })
+    child.once('error', (error) => finish(reject, new Error(`cannot open the file picker: ${error.message}`)))
     child.once('close', (code) => {
-      clearTimeout(timer)
-      if (code === 0) resolve(stdout)
-      else if (code === 1 && process.platform !== 'win32') resolve('')
-      else reject(new Error(`file picker failed (code ${code})${stderr === '' ? '' : `: ${stderr}`}`))
+      if (code === 0) finish(resolve, stdout)
+      else if (code === 1 && process.platform !== 'win32') finish(resolve, '')
+      else finish(reject, new Error(`file picker failed (code ${code})${stderr === '' ? '' : `: ${stderr}`}`))
     })
   })
 }

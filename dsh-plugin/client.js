@@ -161,6 +161,7 @@ window.__ModuleLoader__.load({
     /** Last successfully opened dump path, persisted for restart recovery. */
     const LAST_DUMP_KEY = 'hprof.lastDumpPath'
     const RECENT_FILES_KEY = 'hprof.recentFiles'
+    const LAST_EXTRACT_DIR_KEY = 'hprof.lastExtractDir'
     let autoRestoreInFlight = null
     let autoRestoreDone = false
 
@@ -180,6 +181,22 @@ window.__ModuleLoader__.load({
         return next
       } catch {
         return readRecentFiles()
+      }
+    }
+
+    function readLastExtractDir() {
+      try {
+        return localStorage.getItem(LAST_EXTRACT_DIR_KEY) ?? ''
+      } catch {
+        return ''
+      }
+    }
+
+    function writeLastExtractDir(dir) {
+      try {
+        localStorage.setItem(LAST_EXTRACT_DIR_KEY, dir)
+      } catch {
+        // Storage can be unavailable; the latest extraction still succeeds.
       }
     }
 
@@ -449,7 +466,7 @@ window.__ModuleLoader__.load({
         children)
     }
 
-    function Table({ columns, rows, onRowClick, onRowSelect, selectedRowId, rowActions, empty, filters, virtual = false, rowHeight = 28, maxHeight = 520 }) {
+    function Table({ columns, rows, onRowClick, onRowSelect, selectedRowId, rowActions, empty, filters, virtual = false, rowHeight = 28, maxHeight = 520, sort = null, onSort = undefined }) {
       const [scrollTop, setScrollTop] = useState(0)
       const [selectedKey, setSelectedKey] = useState(null)
       const scrollRef = useRef(null)
@@ -502,13 +519,26 @@ window.__ModuleLoader__.load({
         end = Math.min(total, start + Math.ceil(maxHeight / rowHeight) + 16)
       }
       const visible = rows.slice(start, end)
+      const moveSelection = (delta) => {
+        if (!actionable || rows.length === 0) return
+        const current = selectedKey === null ? -1 : rows.findIndex((row) => keyOf(row) === selectedKey)
+        const next = Math.max(0, Math.min(rows.length - 1, current + delta))
+        const row = rows[next]
+        setSelectedKey(keyOf(row))
+        onRowSelect?.(row)
+      }
       const table = h('table', { className: 'hp-table', style: S.table },
         h('thead', null,
-          h('tr', null, effectiveColumns.map((column) => h('th', {
-            key: column.key,
-            className: 'hp-th',
-            style: { ...S.th, textAlign: column.align ?? 'left' },
-          }, column.title))),
+          h('tr', null, effectiveColumns.map((column) => {
+            const sortable = typeof onSort === 'function' && column.key !== '__actions' && column.key !== '__selected'
+            return h('th', {
+              key: column.key,
+              className: `hp-th${sortable ? ' hp-th-sortable' : ''}`,
+              style: { ...S.th, textAlign: column.align ?? 'left', cursor: sortable ? 'pointer' : undefined },
+              onClick: sortable ? () => onSort(column.key) : undefined,
+              title: sortable ? `按${column.title}排序` : undefined,
+            }, `${column.title}${sort === column.key ? ' ↓' : ''}`)
+          })),
           filters === undefined || filters === null
             ? null
             : h('tr', null, effectiveColumns.map((column, index) => {
@@ -569,10 +599,33 @@ window.__ModuleLoader__.load({
           virtual && end < total
             ? h('tr', { style: { height: (total - end) * rowHeight } }, h('td', { colSpan: effectiveColumns.length, style: { padding: 0, border: 'none' } }))
             : null))
-      if (!virtual) return h('div', { style: S.tableWrap }, table)
+      const keyboardHandler = (event) => {
+        if (!actionable) return
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault()
+          moveSelection(event.key === 'ArrowDown' ? 1 : -1)
+          return
+        }
+        if (event.key === 'Enter') {
+          const row = selectedKey === null ? null : rows.find((item) => keyOf(item) === selectedKey)
+          if (row !== null && row !== undefined) {
+            event.preventDefault()
+            onRowClick(row)
+          }
+        }
+      }
+      if (!virtual) return h('div', {
+        style: S.tableWrap,
+        tabIndex: actionable ? 0 : undefined,
+        role: actionable ? 'grid' : undefined,
+        onKeyDown: keyboardHandler,
+      }, table)
       return h('div', {
         ref: scrollRef,
         style: { ...S.scroll, maxHeight },
+        tabIndex: actionable ? 0 : undefined,
+        role: actionable ? 'grid' : undefined,
+        onKeyDown: keyboardHandler,
         onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
       }, table)
     }
@@ -864,6 +917,12 @@ window.__ModuleLoader__.load({
             { value: filters.minBytes, onChange: (value) => set('minBytes', value), placeholder: '最小字节', type: 'number' },
           ],
           rows: items,
+          virtual: true,
+          sort,
+          onSort: (key) => {
+            if (key === 'depth') setSort('depth')
+            else if (key === 'retained') setSort('retained')
+          },
           onRowClick: (row) => onObject(row.id),
           onRowSelect: (row) => onSelectRow?.('instances', row),
           selectedRowId,
@@ -2440,7 +2499,7 @@ window.__ModuleLoader__.load({
         ))
     }
 
-    function ArchivePicker({ choice, busy, error, onCancel, onExtract }) {
+    function ArchivePicker({ choice, busy, error, job, onCancel, onCancelJob, onExtract }) {
       const [entry, setEntry] = useState(choice.entries[0]?.name ?? '')
       const [outDir, setOutDir] = useState(choice.defaultDir ?? '')
       const [localError, setLocalError] = useState('')
@@ -2487,8 +2546,17 @@ window.__ModuleLoader__.load({
             className: 'hp-input', style: { ...S.input, flex: '1 1 auto' }, value: outDir,
             onChange: (event) => setOutDir(event.target.value),
           }),
-          h(Btn, { onClick: () => { void chooseDir() }, disabled: picking || busy }, picking ? '选择中…' : '选择目录…')),
+          h(Btn, { onClick: () => { void chooseDir() }, disabled: picking || busy }, picking ? '选择中…' : '选择目录…'),
+          readLastExtractDir() === '' ? null : h(Btn, { onClick: () => setOutDir(readLastExtractDir()) }, '上次目录')),
         h('div', { style: S.hint }, '默认解压到 ZIP 所在目录；同名 .hprof 默认不覆盖。'),
+        job === null ? null : h('div', { style: { marginTop: 10 } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 } },
+            h('span', null, job.state === 'running' ? '正在解压…' : job.state),
+            h('span', null, `${job.progress ?? 0}%`)),
+          h('div', { style: { height: 6, borderRadius: 3, background: 'var(--dsw-alias-bg-layer-3)', overflow: 'hidden' } },
+            h('div', { style: { height: '100%', width: `${job.progress ?? 0}%`, background: 'var(--dsw-alias-brand-primary)', transition: 'width 200ms' } })),
+          h('div', { style: { ...S.row, justifyContent: 'flex-end', marginTop: 6 } },
+            h(Btn, { onClick: onCancelJob, disabled: job.state !== 'running' }, '取消解压'))),
         h('label', { style: { ...S.muted, display: 'flex', gap: 5, alignItems: 'center', marginTop: 8 } },
           h('input', { type: 'checkbox', checked: overwrite, onChange: (event) => setOverwrite(event.target.checked) }),
           '目标已存在时覆盖'),
@@ -2575,6 +2643,7 @@ window.__ModuleLoader__.load({
       const [retainedSetLoading, setRetainedSetLoading] = useState(false)
       const [archiveChoice, setArchiveChoice] = useState(null)
       const [archiveBusy, setArchiveBusy] = useState(false)
+      const [archiveJob, setArchiveJob] = useState(null)
       const [syncStatus, setSyncStatus] = useState({ state: 'idle', poll: 'idle', error: '' })
       const [chatDraftCommand, setChatDraftCommand] = useState(null)
       const [mountNonce, setMountNonce] = useState(0)
@@ -2895,13 +2964,42 @@ window.__ModuleLoader__.load({
       }, [activeDumpId])
 
       async function extractArchive(pathValue, entry, outDir, overwrite = false) {
-        const result = await api('/archive/extract', {
+        const started = await api('/archive/extract', {
           method: 'POST',
           body: { path: pathValue, entry, out_dir: outDir, overwrite },
         })
-        setNotice(`已解压：${result.path}`)
-        setArchiveChoice(null)
-        await openDump(result.path)
+        const jobId = started?.job_id
+        if (typeof jobId !== 'string') throw new Error('Host 没有返回解压任务')
+        let current = { job_id: jobId, state: 'running', progress: 0 }
+        setArchiveJob(current)
+        try {
+          for (;;) {
+            await new Promise((resolve) => setTimeout(resolve, 300))
+            current = await api(`/archive/job?job_id=${encodeURIComponent(jobId)}`)
+            setArchiveJob(current)
+            if (current.state === 'done') {
+              setNotice(`已解压：${current.path}`)
+              writeLastExtractDir(String(current.path).replace(/[\\/][^\\/]*$/, ''))
+              setArchiveChoice(null)
+              await openDump(current.path)
+              return
+            }
+            if (current.state === 'cancelled') throw new Error('解压已取消')
+            if (current.state === 'error') throw new Error(current.error || '解压失败')
+          }
+        } finally {
+          setArchiveJob(null)
+        }
+      }
+
+      async function cancelArchive() {
+        if (archiveJob === null) return
+        try {
+          await api('/archive/cancel', { method: 'POST', body: { job_id: archiveJob.job_id } })
+          setNotice('正在取消解压…')
+        } catch (cause) {
+          setError(String(cause?.message ?? cause))
+        }
       }
 
       async function processSelectedPath(selectedPath) {
@@ -3342,7 +3440,10 @@ window.__ModuleLoader__.load({
           h(Btn, { onClick: () => { void refresh() }, disabled: busy }, '刷新'),
           h(Btn, { danger: true, onClick: closeDump, disabled: busy || activeDumpId === null }, '关闭 dump'),
           h(Btn, { onClick: () => { void writeReport() }, disabled: busy || activeDumpId === null }, '报告'),
-          h(Btn, { onClick: () => { void writeReport('html') }, disabled: busy || activeDumpId === null }, 'HTML 报告')),
+          h(Btn, { onClick: () => { void writeReport('html') }, disabled: busy || activeDumpId === null }, 'HTML 报告'),
+          archiveJob === null ? null : h('div', { style: { ...S.row, gap: 6, padding: '2px 8px', borderRadius: 6, background: 'var(--dsw-alias-bg-layer-2)' } },
+            h('span', { style: S.hint }, `解压 ${archiveJob.progress ?? 0}%`),
+            h(Btn, { onClick: () => { void cancelArchive() } }, '取消解压'))),
         h('div', { className: 'hp-tabs', style: S.tabs }, tabs.map(([key, label]) => h('button', {
           key, type: 'button',
           className: (drillDown ? (tab === 'path' ? key === 'path' : key === 'classes') : tab === key) ? 'hp-tab hp-tab-active' : 'hp-tab',
@@ -3432,7 +3533,9 @@ window.__ModuleLoader__.load({
             choice: archiveChoice,
             busy: archiveBusy,
             error,
+            job: archiveJob,
             onCancel: () => { setArchiveChoice(null); setError('') },
+            onCancelJob: () => { void cancelArchive() },
             onExtract: (entry, outDir, overwrite) => { void extractSelectedArchive(archiveChoice, entry, outDir, overwrite) },
           }))
     }
