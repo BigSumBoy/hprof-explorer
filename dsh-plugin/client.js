@@ -1185,6 +1185,7 @@ window.__ModuleLoader__.load({
       const UNREACHABLE_SIZE = 50
       const [weak, setWeak] = useState(false)
       const [allGroups, setAllGroups] = useState(false)
+      const [allPaths, setAllPaths] = useState(false)
       const [mode, setMode] = useState('tree')
       const [highlightKey, setHighlightKey] = useState(null)
       const [highlightCount, setHighlightCount] = useState(0)
@@ -1198,7 +1199,7 @@ window.__ModuleLoader__.load({
       }, [weakRequest])
       const pageSize = allGroups ? 100 : PAGE_SIZE
       const result = useFetch(dumpId && classInfo
-        ? `${API}/classpaths?dump_id=${encodeURIComponent(dumpId)}&class_id=${classInfo.id}&kind=${classInfo.kind ?? 'class'}&page=${page}&size=${pageSize}${weak ? '&weak=1' : ''}`
+        ? `${API}/classpaths?dump_id=${encodeURIComponent(dumpId)}&class_id=${classInfo.id}&kind=${classInfo.kind ?? 'class'}&page=${page}&size=${pageSize}${weak ? '&weak=1' : ''}${allPaths ? '&all_paths=1' : ''}`
         : null, { cache: true })
       const data = result.data
       useEffect(() => {
@@ -1319,7 +1320,10 @@ window.__ModuleLoader__.load({
             : null,
           h(Btn, {
             onClick: () => { setAllGroups((value) => !value); setPage(0) },
-          }, allGroups ? '分页显示' : '全部路径组')),
+          }, allGroups ? '分页显示' : '全部路径组'),
+          h(Btn, {
+            onClick: () => { setAllPaths((value) => !value); setPage(0) },
+          }, allPaths ? '聚合最短路径' : '全部路径（采样）')),
         data === null
           ? h('div', { style: S.muted }, '加载中…')
           : h('div', null,
@@ -1360,7 +1364,7 @@ window.__ModuleLoader__.load({
                 h('div', { style: S.chain }, (group.steps ?? []).map((step, stepIndex) => h('div', {
                   key: stepIndex, style: S.chainLine,
                 }, `${stepIndex === 0 ? '' : '↳ '}${step.className}${step.via ? `  —(${step.via})→` : ''}`))))),
-            h('div', { style: { ...S.row, marginTop: 8 } },
+            allPaths ? h('div', { style: S.hint }, `采样 ${data.scanned ?? 0} / ${data.totalObjects ?? 0} 个对象，${data.sampled ? '已截断' : '完整'}`) : h('div', { style: { ...S.row, marginTop: 8 } },
               h(Btn, { onClick: () => setPage((value) => Math.max(0, value - 1)), disabled: page === 0 }, '上一页'),
               h('span', { style: S.muted }, `第 ${page + 1} / ${groupPages} 页`),
               h(Btn, { onClick: () => setPage((value) => value + 1), disabled: !data.hasMore }, '下一页'),

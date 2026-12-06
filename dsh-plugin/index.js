@@ -1020,9 +1020,9 @@ function paramsFromQuery(searchParams) {
     if (value === '') continue
     if (key === 'id' || key === 'class_id' || key === 'page' || key === 'size' || key === 'limit'
       || key === 'parent' || key === 'offset' || key === 'min_bytes' || key === 'min_retained'
-      || key === 'min_length') {
+      || key === 'min_length' || key === 'sample_limit' || key === 'paths_per_object') {
       params[key] = Number(value)
-    } else if (key === 'weak' || key === 'readable' || key === 'all' || key === 'refresh') {
+    } else if (key === 'weak' || key === 'readable' || key === 'all' || key === 'refresh' || key === 'all_paths') {
       params[key] = value === '1' || value === 'true'
     } else {
       params[key] = value

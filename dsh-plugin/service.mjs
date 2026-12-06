@@ -416,6 +416,9 @@ export function createHprofService(runtime, options = {}) {
           weak: params.weak === true,
           page,
           size,
+          all_paths: params.all_paths === true,
+          sample_limit: params.sample_limit,
+          paths_per_object: params.paths_per_object,
           include_holders: true,
         }, exec)
         return compactClassPaths(result, page, size)
@@ -495,7 +498,8 @@ export function createHprofService(runtime, options = {}) {
         )
         const recorded = findings.list({ dump_id: dumpId }).findings
         const original = await fs.readFile(report.path, 'utf8')
-        const markdown = `${original}${renderFindings(recorded)}`
+        const generatedAt = new Date().toISOString()
+        const markdown = `> Generated ${generatedAt} · dump ${dumpId}\n\n${original}${renderFindings(recorded)}`
         if (params.format === 'html') {
           const target = report.path.replace(/\.md$/i, '') + '.html'
           const html = renderReportHtml(markdown, report)
@@ -504,6 +508,8 @@ export function createHprofService(runtime, options = {}) {
             ...report,
             path: target,
             format: 'html',
+            generatedAt,
+            dump_id: dumpId,
             bytes: Buffer.byteLength(html),
             preview: html.slice(0, 1_500),
           }
@@ -511,6 +517,9 @@ export function createHprofService(runtime, options = {}) {
         await fs.writeFile(report.path, markdown, 'utf8')
         return {
           ...report,
+          format: 'markdown',
+          generatedAt,
+          dump_id: dumpId,
           bytes: Buffer.byteLength(markdown),
           preview: markdown.slice(0, 1_500),
           findings: recorded.length,

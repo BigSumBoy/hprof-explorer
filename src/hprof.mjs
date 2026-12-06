@@ -1546,6 +1546,62 @@ export class HprofIndex {
   }
 
   /**
+   * Sample all simple GC-root paths for a class and group them into chains.
+   * This is intentionally bounded: class-level all-paths over tens of thousands
+   * of objects is not a useful interactive operation.
+   */
+  classAllPaths(kind, id, options = {}) {
+    const key = kind === 'primitive' ? `p:${id}` : `c:${id}`;
+    const ids = this.members.get(key) ?? [];
+    const className = kind === 'primitive' ? primName(id) : this.className(id);
+    const limitObjects = Math.max(1, Math.min(1000, Number(options.limitObjects) || 200));
+    const pathsPerObject = Math.max(1, Math.min(20, Number(options.pathsPerObject) || 5));
+    const groups = new Map();
+    let scanned = 0;
+    let sampled = false;
+    for (const objectId of ids) {
+      if (scanned >= limitObjects) {
+        sampled = true;
+        break;
+      }
+      const result = this.pathsToRoot(objectId, {
+        weak: options.weak === true,
+        limit: pathsPerObject,
+        maxDepth: 64,
+      });
+      if (result === null || result.found !== true) continue;
+      scanned++;
+      for (const item of result.paths) {
+        const steps = item.path.map((step, index) => ({
+          className: step.className,
+          via: index === 0 ? null : String(step.via ?? '').replace(/^\[\d+\]$/, '[]'),
+        }));
+        const signature = steps.map((step) => `${step.className}\u0001${step.via ?? ''}`).join('\u0002');
+        const group = groups.get(signature) ?? { signature, steps, count: 0, shallow: 0, samples: [] };
+        group.count++;
+        if (group.samples.length < 5) group.samples.push({ id: objectId });
+        groups.set(signature, group);
+      }
+    }
+    const list = [...groups.values()].sort((a, b) => b.count - a.count);
+    return {
+      kind,
+      id,
+      className,
+      includeWeak: options.weak === true,
+      allPaths: true,
+      totalObjects: ids.length,
+      scanned,
+      reachable: scanned,
+      unreachable: Math.max(0, ids.length - scanned),
+      sampled,
+      groupCount: list.length,
+      groupOffset: 0,
+      groups: list.slice(0, 100),
+    };
+  }
+
+  /**
    * Enumerate simple reference paths to a GC root. Excluded classes and fields
    * are applied while walking reverse edges, so alternate paths are discovered.
    */

@@ -203,6 +203,13 @@ const methods = {
     if (!Number.isSafeInteger(id) || id < 0) throw new Error('class_id must be a non-negative integer')
     const page = clamp(params.page, 0, 0, 100_000)
     const size = clamp(params.size, 100, 1, 100)
+    if (params.all_paths === true) {
+      return idx.classAllPaths(kind, id, {
+        weak: params.weak === true,
+        limitObjects: params.sample_limit,
+        pathsPerObject: params.paths_per_object,
+      })
+    }
     const result = idx.classPaths(kind, id, 20_000, size, params.weak === true, page * size)
     if (result === null) throw new Error('analysis not ready')
     result.page = page
