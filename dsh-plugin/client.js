@@ -2193,6 +2193,64 @@ window.__ModuleLoader__.load({
         ))
     }
 
+    function ArchivePicker({ choice, busy, error, onCancel, onExtract }) {
+      const [entry, setEntry] = useState(choice.entries[0]?.name ?? '')
+      const [outDir, setOutDir] = useState(choice.defaultDir ?? '')
+      const [localError, setLocalError] = useState('')
+      const [picking, setPicking] = useState(false)
+      async function chooseDir() {
+        setPicking(true)
+        setLocalError('')
+        try {
+          const picked = await api('/pick-directory', { method: 'POST', body: {} })
+          if (picked?.path !== undefined) setOutDir(picked.path)
+        } catch (cause) {
+          setLocalError(String(cause?.message ?? cause))
+        } finally {
+          setPicking(false)
+        }
+      }
+      return h('div', {
+        style: {
+          position: 'fixed', inset: 0, zIndex: 2000, background: 'rgba(0,0,0,0.35)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24,
+        },
+        onClick: busy ? undefined : onCancel,
+      }, h('div', {
+        className: 'hp-card',
+        style: { width: 'min(680px, 100%)', maxHeight: '80vh', overflow: 'auto', padding: 18, background: 'var(--dsw-alias-bg-layer-1)' },
+        onClick: (event) => event.stopPropagation(),
+      },
+        h('div', { style: { ...S.title, marginBottom: 6 } }, '压缩包中有多个 HPROF'),
+        h('div', { style: S.hint }, `${choice.path} · 选择一个解压并打开`),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 14 } }, choice.entries.map((item) => h('label', {
+          key: item.name,
+          style: { ...S.row, gap: 8, padding: '7px 9px', borderRadius: 7, background: 'var(--dsw-alias-bg-layer-2)', cursor: 'pointer' },
+        },
+          h('input', {
+            type: 'radio', name: 'hprof-archive-entry', checked: entry === item.name,
+            onChange: () => setEntry(item.name),
+          }),
+          h('span', { style: { ...S.mono, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis' } }, item.name),
+          h('span', { style: S.muted }, item.size === null ? '' : formatBytes(item.size))))),
+        h('div', { style: { ...S.row, marginTop: 16 } },
+          h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' } }, '解压目录'),
+          h('input', {
+            className: 'hp-input', style: { ...S.input, flex: '1 1 auto' }, value: outDir,
+            onChange: (event) => setOutDir(event.target.value),
+          }),
+          h(Btn, { onClick: () => { void chooseDir() }, disabled: picking || busy }, picking ? '选择中…' : '选择目录…')),
+        h('div', { style: S.hint }, '默认解压到 ZIP 所在目录；同名 .hprof 不会被覆盖。'),
+        localError === '' ? null : h('div', { style: { ...S.error, marginTop: 8 } }, localError),
+        error === '' ? null : h('div', { style: { ...S.error, marginTop: 8 } }, error),
+        h('div', { style: { ...S.row, justifyContent: 'flex-end', marginTop: 16 } },
+          h(Btn, { onClick: onCancel, disabled: busy }, '取消'),
+          h(Btn, {
+            primary: true, disabled: busy || entry === '' || outDir.trim() === '',
+            onClick: () => { void onExtract(entry, outDir) },
+          }, busy ? '解压中…' : '解压并打开'))))
+    }
+
     function HprofTab(props) {
       const hideChat = props.hideChat === true
       const onCloseWorkspace = typeof props.onCloseWorkspace === 'function' ? props.onCloseWorkspace : undefined
@@ -2251,6 +2309,8 @@ window.__ModuleLoader__.load({
       const [classPathState, setClassPathState] = useState(null)
       const [retainedSet, setRetainedSet] = useState(null)
       const [retainedSetLoading, setRetainedSetLoading] = useState(false)
+      const [archiveChoice, setArchiveChoice] = useState(null)
+      const [archiveBusy, setArchiveBusy] = useState(false)
       const [syncStatus, setSyncStatus] = useState({ state: 'idle', poll: 'idle', error: '' })
       const [chatDraftCommand, setChatDraftCommand] = useState(null)
       const [mountNonce, setMountNonce] = useState(0)
@@ -2570,6 +2630,16 @@ window.__ModuleLoader__.load({
         }
       }, [activeDumpId])
 
+      async function extractArchive(pathValue, entry, outDir) {
+        const result = await api('/archive/extract', {
+          method: 'POST',
+          body: { path: pathValue, entry, out_dir: outDir },
+        })
+        setNotice(`已解压：${result.path}`)
+        setArchiveChoice(null)
+        await openDump(result.path)
+      }
+
       async function pickAndOpen() {
         if (busy) return
         setBusy(true)
@@ -2577,14 +2647,41 @@ window.__ModuleLoader__.load({
         setNotice('')
         try {
           const picked = await api('/pick-file', { method: 'POST', body: {} })
-          if (picked?.path) {
-            setPathInput(picked.path)
+          if (picked?.path === undefined) return
+          setPathInput(picked.path)
+          if (!/\.zip$/i.test(picked.path)) {
             await openDump(picked.path)
+            return
+          }
+          const listing = await api('/archive/list', { method: 'POST', body: { path: picked.path } })
+          const entries = listing?.entries ?? []
+          if (entries.length === 0) throw new Error('这个压缩包里没有 .hprof 文件')
+          if (entries.length === 1) {
+            await extractArchive(picked.path, entries[0].name, listing.defaultDir)
+          } else {
+            setArchiveChoice({
+              path: picked.path,
+              entries,
+              defaultDir: listing.defaultDir,
+            })
           }
         } catch (cause) {
           setError(String(cause?.message ?? cause))
         } finally {
           setBusy(false)
+        }
+      }
+
+      async function extractSelectedArchive(choice, entry, outDir) {
+        setArchiveBusy(true)
+        setError('')
+        try {
+          await extractArchive(choice.path, entry, outDir)
+          setArchiveChoice(null)
+        } catch (cause) {
+          setError(String(cause?.message ?? cause))
+        } finally {
+          setArchiveBusy(false)
         }
       }
 
@@ -2987,6 +3084,15 @@ window.__ModuleLoader__.load({
             dumpId: activeDumpId,
             dumpFile: dumps.find((dump) => dump.dump_id === activeDumpId)?.file,
             draftCommand: chatDraftCommand,
+          }),
+        archiveChoice === null
+          ? null
+          : h(ArchivePicker, {
+            choice: archiveChoice,
+            busy: archiveBusy,
+            error,
+            onCancel: () => { setArchiveChoice(null); setError('') },
+            onExtract: (entry, outDir) => { void extractSelectedArchive(archiveChoice, entry, outDir) },
           }))
     }
 

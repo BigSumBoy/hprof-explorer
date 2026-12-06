@@ -232,8 +232,14 @@ return { total: stats.totalObjects, groups: paths.groups.length }
 路径输入框右边有 **「选择并打开…」**：
 
 - 点击后打开 Host 本机的系统文件选择器；
-- 只列 `.hprof`（也可切到 All files）；
-- 选中后自动打开并解析，不需要再粘贴路径。
+- 支持 `.hprof` 和 `.zip`；
+- 选中 `.hprof` 直接打开；
+- 选中 `.zip` 时自动扫描包内 `.hprof`：
+  - 只有 1 个：自动解压并打开；
+  - 有多个：弹出选择框，选一个再解压；
+- 解压目录默认是 ZIP 所在目录，可在弹窗里修改或点「选择目录…」；
+- 同名 `.hprof` 已存在时不会覆盖，会提示换目录；
+- 当前压缩包支持 ZIP；不支持 7z/rar。
 
 文件选择器运行在 **Host 机器**上，不是浏览器沙箱：
 
@@ -290,7 +296,7 @@ tab 内布局：
 | 方法 | 路径 |
 |---|---|
 | GET | `/dumps`、`/summary`、`/classes`、`/instances`、`/object`、`/path`、`/classpaths`、`/retained`、`/retained-classes`、`/leaks`、`/domtree`、`/strings`、`/roots`、`/referrers`、`/references`、`/diff` |
-| POST | `/open`、`/close`、`/pick-file`、`/retained-set`、`/report` |
+| POST | `/open`、`/close`、`/pick-file`、`/pick-directory`、`/archive/list`、`/archive/extract`、`/retained-set`、`/report` |
 
 ## 开发时重载
 

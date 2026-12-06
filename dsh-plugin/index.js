@@ -593,6 +593,25 @@ export function createApiHandler(runtime, options = {}) {
         ))
         return
       }
+      if (req.method === 'POST' && route === '/pick-directory') {
+        const picked = await pickDirectory()
+        sendJson(res, 200, picked === null ? { cancelled: true } : { path: picked })
+        return
+      }
+      if (req.method === 'POST' && route === '/archive/list') {
+        const body = await readJsonBody(req)
+        sendJson(res, 200, await listHprofArchive(String(body.path ?? '')))
+        return
+      }
+      if (req.method === 'POST' && route === '/archive/extract') {
+        const body = await readJsonBody(req)
+        sendJson(res, 200, await extractHprofArchive(
+          String(body.path ?? ''),
+          String(body.entry ?? ''),
+          body.out_dir === undefined ? undefined : String(body.out_dir),
+        ))
+        return
+      }
       if (req.method === 'POST' && route === '/pick-file') {
         const picked = await pickHprofFile()
         sendJson(res, 200, picked === null ? { cancelled: true } : { path: picked })
@@ -674,7 +693,7 @@ async function pickHprofFile() {
         'Add-Type -AssemblyName System.Windows.Forms',
         '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
         "$dialog.Title = 'Select HPROF dump'",
-        "$dialog.Filter = 'HPROF files (*.hprof)|*.hprof|All files (*.*)|*.*'",
+        "$dialog.Filter = 'HPROF or ZIP (*.hprof;*.zip)|*.hprof;*.zip|HPROF files (*.hprof)|*.hprof|ZIP archives (*.zip)|*.zip|All files (*.*)|*.*'",
         '$dialog.CheckFileExists = $true',
         '$dialog.Multiselect = $false',
         'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.FileName) }',
@@ -684,13 +703,13 @@ async function pickHprofFile() {
       return output === '' ? null : output
     }
     if (process.platform === 'darwin') {
-      const script = 'set f to choose file with prompt "Select HPROF dump" of type {"hprof"}; POSIX path of f'
+      const script = 'set f to choose file with prompt "Select HPROF or ZIP" of type {"hprof", "zip"}; POSIX path of f'
       return normalizePickedPath(await runFileDialog('osascript', ['-e', script]))
     }
     const output = await runFileDialog('zenity', [
       '--file-selection',
       '--title=Select HPROF dump',
-      '--file-filter=HPROF files (*.hprof) | *.hprof',
+      '--file-filter=HPROF or ZIP (*.hprof;*.zip) | *.hprof *.zip',
       '--file-filter=All files | *',
     ])
     return normalizePickedPath(output)
@@ -699,14 +718,111 @@ async function pickHprofFile() {
   }
 }
 
+async function pickDirectory() {
+  if (filePickerActive) throw new Error('a picker is already open')
+  filePickerActive = true
+  try {
+    if (process.platform === 'win32') {
+      const script = [
+        '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+        "$dialog.Description = 'Select HPROF extraction directory'",
+        '$dialog.ShowNewFolderButton = $true',
+        'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }',
+      ].join('; ')
+      const encoded = Buffer.from(script, 'utf16le').toString('base64')
+      return normalizePickedPath(await runFileDialog('powershell.exe', ['-NoProfile', '-STA', '-EncodedCommand', encoded]))
+    }
+    if (process.platform === 'darwin') {
+      return normalizePickedPath(await runFileDialog('osascript', ['-e', 'set f to choose folder with prompt "Select HPROF extraction directory"; POSIX path of f']))
+    }
+    return normalizePickedPath(await runFileDialog('zenity', ['--file-selection', '--directory', '--title=Select HPROF extraction directory']))
+  } finally {
+    filePickerActive = false
+  }
+}
+
+async function listHprofArchive(archivePath) {
+  const absolute = path.resolve(archivePath)
+  if (!fs.existsSync(absolute)) throw new Error(`archive does not exist: ${absolute}`)
+  if (process.platform === 'win32') {
+    const script = [
+      '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false',
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:HPROF_ZIP)',
+      '$items = @()',
+      'foreach ($entry in $zip.Entries) { if ($entry.FullName -match "(?i)\\.hprof$") { $items += [pscustomobject]@{ name = $entry.FullName; size = $entry.Length } } }',
+      '$zip.Dispose()',
+      'if ($null -eq $items) { [Console]::Out.Write("[]") } else { [Console]::Out.Write((ConvertTo-Json -InputObject @($items) -Compress)) }',
+    ].join('; ')
+    const output = await runPowerShellScript(script, { HPROF_ZIP: absolute })
+    const parsed = JSON.parse(output === '' ? '[]' : output)
+    return {
+      path: absolute,
+      defaultDir: path.dirname(absolute),
+      entries: (Array.isArray(parsed) ? parsed : [parsed]).map((entry) => ({
+        name: String(entry.name),
+        size: Number(entry.size) || 0,
+        basename: path.basename(String(entry.name)),
+      })),
+    }
+  }
+  const output = await runFileDialog('unzip', ['-Z1', absolute], 60_000)
+  const entries = output.split(/\r?\n/).map((line) => line.trim()).filter((line) => /\.hprof$/i.test(line))
+  return {
+    path: absolute,
+    defaultDir: path.dirname(absolute),
+    entries: entries.map((name) => ({ name, size: null, basename: path.basename(name) })),
+  }
+}
+
+async function extractHprofArchive(archivePath, entryName, outDir) {
+  const absolute = path.resolve(archivePath)
+  const listing = await listHprofArchive(absolute)
+  const entry = listing.entries.find((item) => item.name === entryName)
+  if (entry === undefined) throw new Error('the selected archive entry is not an hprof file')
+  const targetDir = path.resolve(outDir === undefined || outDir === '' ? listing.defaultDir : String(outDir))
+  const target = path.join(targetDir, entry.basename)
+  if (fs.existsSync(target)) throw new Error(`target already exists: ${target}`)
+  await fs.promises.mkdir(targetDir, { recursive: true })
+  if (process.platform === 'win32') {
+    const script = [
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:HPROF_ZIP)',
+      '$entry = $zip.GetEntry($env:HPROF_ENTRY)',
+      'if ($null -eq $entry) { $zip.Dispose(); exit 2 }',
+      '[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:HPROF_DEST, $false)',
+      '$zip.Dispose()',
+    ].join('; ')
+    await runPowerShellScript(script, {
+      HPROF_ZIP: absolute,
+      HPROF_ENTRY: entry.name,
+      HPROF_DEST: target,
+    }, 10 * 60_000)
+  } else {
+    await runFileDialog('unzip', ['-j', '-o', absolute, entry.name, '-d', targetDir], 10 * 60_000)
+  }
+  return { path: target, archive: absolute, entry: entry.name, dir: targetDir }
+}
+
+function runPowerShellScript(script, env, timeoutMs = 2 * 60_000) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return runFileDialog('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], timeoutMs, env)
+}
+
 function normalizePickedPath(value) {
   const picked = String(value ?? '').trim()
   return picked === '' ? null : picked
 }
 
-function runFileDialog(command, args, timeoutMs = 10 * 60_000) {
+function runFileDialog(command, args, timeoutMs = 10 * 60_000, env = undefined) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(command, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: env === undefined ? process.env : { ...process.env, ...env },
+    })
     let stdout = ''
     let stderr = ''
     const timer = setTimeout(() => {
