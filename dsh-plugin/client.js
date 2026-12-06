@@ -2074,7 +2074,7 @@ window.__ModuleLoader__.load({
 
     function LeaksTab({ dumpId, onClass, onClassPaths }) {
       const [nonce, setNonce] = useState(0)
-      const result = useFetch(dumpId ? `${API}/leaks?dump_id=${encodeURIComponent(dumpId)}&limit=8&_=${nonce}${nonce > 0 ? '&refresh=1' : ''}` : null, { cache: true })
+      const result = useFetch(dumpId ? `${API}/leaks?dump_id=${encodeURIComponent(dumpId)}&limit=8&_=${nonce}${nonce > 0 ? '&refresh=1' : ''}` : null)
       if (result.error !== null) return h('div', { style: S.error }, result.error)
       const data = result.data
       const suspects = data?.suspects ?? []
