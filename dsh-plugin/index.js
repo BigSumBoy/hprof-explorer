@@ -615,6 +615,7 @@ export function createApiHandler(runtime, options = {}) {
           String(body.path ?? ''),
           String(body.entry ?? ''),
           body.out_dir === undefined ? undefined : String(body.out_dir),
+          body.overwrite === true,
         ))
         return
       }
@@ -707,7 +708,7 @@ async function pickHprofFile() {
         'Add-Type -AssemblyName System.Windows.Forms',
         '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
         "$dialog.Title = 'Select HPROF dump'",
-        "$dialog.Filter = 'HPROF or ZIP (*.hprof;*.zip)|*.hprof;*.zip|HPROF files (*.hprof)|*.hprof|ZIP archives (*.zip)|*.zip|All files (*.*)|*.*'",
+        "$dialog.Filter = 'HPROF or archive (*.hprof;*.zip;*.tar.gz;*.tgz)|*.hprof;*.zip;*.tar.gz;*.tgz|HPROF files (*.hprof)|*.hprof|ZIP archives (*.zip)|*.zip|TAR archives (*.tar.gz;*.tgz)|*.tar.gz;*.tgz|All files (*.*)|*.*'",
         '$dialog.CheckFileExists = $true',
         '$dialog.Multiselect = $false',
         'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.FileName) }',
@@ -740,7 +741,7 @@ async function receiveUpload(req) {
   } catch {
     name = path.basename(rawName)
   }
-  if (!/\.(hprof|zip)$/i.test(name)) throw new Error('upload must be a .hprof or .zip file')
+  if (!/\.(hprof|zip|tar\.gz|tgz)$/i.test(name)) throw new Error('upload must be a .hprof, .zip, .tar.gz or .tgz file')
   const dir = path.join(os.tmpdir(), 'dsh-hprof-uploads')
   await fs.promises.mkdir(dir, { recursive: true })
   const target = path.join(dir, `${Date.now()}-${randomUUID().slice(0, 8)}-${name}`)
@@ -788,6 +789,15 @@ async function pickDirectory() {
 async function listHprofArchive(archivePath) {
   const absolute = path.resolve(archivePath)
   if (!fs.existsSync(absolute)) throw new Error(`archive does not exist: ${absolute}`)
+  if (/\.(tar\.gz|tgz)$/i.test(absolute)) {
+    const output = await runFileDialog('tar', ['-tzf', absolute], 60_000)
+    const entries = output.split(/\r?\n/).map((line) => line.trim()).filter((line) => /\.hprof$/i.test(line))
+    return {
+      path: absolute,
+      defaultDir: path.dirname(absolute),
+      entries: entries.map((name) => ({ name, size: null, basename: path.basename(name) })),
+    }
+  }
   if (process.platform === 'win32') {
     const script = [
       '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false',
@@ -819,28 +829,35 @@ async function listHprofArchive(archivePath) {
   }
 }
 
-async function extractHprofArchive(archivePath, entryName, outDir) {
+async function extractHprofArchive(archivePath, entryName, outDir, overwrite = false) {
   const absolute = path.resolve(archivePath)
   const listing = await listHprofArchive(absolute)
   const entry = listing.entries.find((item) => item.name === entryName)
   if (entry === undefined) throw new Error('the selected archive entry is not an hprof file')
   const targetDir = path.resolve(outDir === undefined || outDir === '' ? listing.defaultDir : String(outDir))
   const target = path.join(targetDir, entry.basename)
-  if (fs.existsSync(target)) throw new Error(`target already exists: ${target}`)
+  if (fs.existsSync(target) && overwrite !== true) throw new Error(`target already exists: ${target}`)
   await fs.promises.mkdir(targetDir, { recursive: true })
+  if (/\.(tar\.gz|tgz)$/i.test(absolute)) {
+    const strip = Math.max(0, entry.name.split('/').length - 1)
+    await runFileDialog('tar', ['-xzf', absolute, '-C', targetDir, `--strip-components=${strip}`, entry.name], 10 * 60_000)
+    return { path: target, archive: absolute, entry: entry.name, dir: targetDir }
+  }
   if (process.platform === 'win32') {
     const script = [
       'Add-Type -AssemblyName System.IO.Compression.FileSystem',
       '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:HPROF_ZIP)',
       '$entry = $zip.GetEntry($env:HPROF_ENTRY)',
       'if ($null -eq $entry) { $zip.Dispose(); exit 2 }',
-      '[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:HPROF_DEST, $false)',
+      '$overwrite = $env:HPROF_OVERWRITE -eq "1"',
+      '[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:HPROF_DEST, $overwrite)',
       '$zip.Dispose()',
     ].join('; ')
     await runPowerShellScript(script, {
       HPROF_ZIP: absolute,
       HPROF_ENTRY: entry.name,
       HPROF_DEST: target,
+      HPROF_OVERWRITE: overwrite === true ? '1' : '0',
     }, 10 * 60_000)
   } else {
     await runFileDialog('unzip', ['-j', '-o', absolute, entry.name, '-d', targetDir], 10 * 60_000)

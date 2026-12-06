@@ -142,6 +142,7 @@ export class HprofIndex {
     this.classes = new Map(); // class id -> class info
     this.objects = new Map(); // object id -> record offset
     this.members = new Map(); // "c:<classId>" or "p:<type>" -> object id array
+    this.instanceSortCache = new Map(); // class+sort -> sorted instance descriptors
     this.classAgg = new Map(); // key -> { kind, id, count, bytes }
     this.roots = []; // { id, type }
     this.rootMask = new Map(); // id -> Set of root types
@@ -792,23 +793,35 @@ export class HprofIndex {
     const minSize = Number(filters.minSize) || 0;
     const idFilter = filters.id ?? '';
     const reachableFilter = filters.reachable ?? '';
-    const filtered = [];
-    for (const oid of ids) {
-      if (!idMatches(oid, idFilter)) continue;
-      const className = this.objectClassName(oid);
-      if (classNameFilter && !className.toLowerCase().includes(classNameFilter)) continue;
-      const heap = this.heapOf(this.objects.get(oid));
-      if (heapFilter && !heap.toLowerCase().includes(heapFilter)) continue;
-      const size = this.objectSize(oid);
-      if (minSize && size < minSize) continue;
-      const node = this.nodeIndex?.get(oid);
-      const depth = node === undefined ? -1 : (this.bfsDist?.[node] ?? -1);
-      if (reachableFilter === 'reachable' && depth < 0) continue;
-      if (reachableFilter === 'unreachable' && depth >= 0) continue;
-      filtered.push({ oid, className, heap, size, depth, retained: node === undefined ? 0 : (this.retained?.[node] ?? 0) });
+    const cacheable = classNameFilter === '' && heapFilter === '' && minSize === 0 && idFilter === ''
+      && reachableFilter === '' && (filters.sort === 'depth' || filters.sort === 'retained');
+    const cacheKey = cacheable ? `${key}:${filters.sort}` : null;
+    let filtered;
+    if (cacheKey !== null && this.instanceSortCache.has(cacheKey)) {
+      filtered = this.instanceSortCache.get(cacheKey);
+    } else {
+      filtered = [];
+      for (const oid of ids) {
+        if (!idMatches(oid, idFilter)) continue;
+        const className = this.objectClassName(oid);
+        if (classNameFilter && !className.toLowerCase().includes(classNameFilter)) continue;
+        const heap = this.heapOf(this.objects.get(oid));
+        if (heapFilter && !heap.toLowerCase().includes(heapFilter)) continue;
+        const size = this.objectSize(oid);
+        if (minSize && size < minSize) continue;
+        const node = this.nodeIndex?.get(oid);
+        const depth = node === undefined ? -1 : (this.bfsDist?.[node] ?? -1);
+        if (reachableFilter === 'reachable' && depth < 0) continue;
+        if (reachableFilter === 'unreachable' && depth >= 0) continue;
+        filtered.push({ oid, className, heap, size, depth, retained: node === undefined ? 0 : (this.retained?.[node] ?? 0) });
+      }
+      if (filters.sort === 'depth') filtered.sort((a, b) => b.depth - a.depth);
+      else if (filters.sort === 'retained') filtered.sort((a, b) => b.retained - a.retained);
+      if (cacheKey !== null) {
+        if (this.instanceSortCache.size >= 20) this.instanceSortCache.delete(this.instanceSortCache.keys().next().value);
+        this.instanceSortCache.set(cacheKey, filtered);
+      }
     }
-    if (filters.sort === 'depth') filtered.sort((a, b) => b.depth - a.depth);
-    else if (filters.sort === 'retained') filtered.sort((a, b) => b.retained - a.retained);
     const start = page * pageSize;
     const slice = filtered.slice(start, start + pageSize);
     return {

@@ -2434,6 +2434,7 @@ window.__ModuleLoader__.load({
       const [entry, setEntry] = useState(choice.entries[0]?.name ?? '')
       const [outDir, setOutDir] = useState(choice.defaultDir ?? '')
       const [localError, setLocalError] = useState('')
+      const [overwrite, setOverwrite] = useState(false)
       const [picking, setPicking] = useState(false)
       async function chooseDir() {
         setPicking(true)
@@ -2477,14 +2478,17 @@ window.__ModuleLoader__.load({
             onChange: (event) => setOutDir(event.target.value),
           }),
           h(Btn, { onClick: () => { void chooseDir() }, disabled: picking || busy }, picking ? '选择中…' : '选择目录…')),
-        h('div', { style: S.hint }, '默认解压到 ZIP 所在目录；同名 .hprof 不会被覆盖。'),
+        h('div', { style: S.hint }, '默认解压到 ZIP 所在目录；同名 .hprof 默认不覆盖。'),
+        h('label', { style: { ...S.muted, display: 'flex', gap: 5, alignItems: 'center', marginTop: 8 } },
+          h('input', { type: 'checkbox', checked: overwrite, onChange: (event) => setOverwrite(event.target.checked) }),
+          '目标已存在时覆盖'),
         localError === '' ? null : h('div', { style: { ...S.error, marginTop: 8 } }, localError),
         error === '' ? null : h('div', { style: { ...S.error, marginTop: 8 } }, error),
         h('div', { style: { ...S.row, justifyContent: 'flex-end', marginTop: 16 } },
           h(Btn, { onClick: onCancel, disabled: busy }, '取消'),
           h(Btn, {
             primary: true, disabled: busy || entry === '' || outDir.trim() === '',
-            onClick: () => { void onExtract(entry, outDir) },
+            onClick: () => { void onExtract(entry, outDir, overwrite) },
           }, busy ? '解压中…' : '解压并打开'))))
     }
 
@@ -2870,10 +2874,10 @@ window.__ModuleLoader__.load({
         }
       }, [activeDumpId])
 
-      async function extractArchive(pathValue, entry, outDir) {
+      async function extractArchive(pathValue, entry, outDir, overwrite = false) {
         const result = await api('/archive/extract', {
           method: 'POST',
-          body: { path: pathValue, entry, out_dir: outDir },
+          body: { path: pathValue, entry, out_dir: outDir, overwrite },
         })
         setNotice(`已解压：${result.path}`)
         setArchiveChoice(null)
@@ -2883,7 +2887,7 @@ window.__ModuleLoader__.load({
       async function processSelectedPath(selectedPath) {
         setPathInput(selectedPath)
         setRecentFiles(writeRecentFile(selectedPath))
-        if (!/\.zip$/i.test(selectedPath)) {
+        if (!/\.(zip|tar\.gz|tgz)$/i.test(selectedPath)) {
           await openDump(selectedPath)
           return
         }
@@ -2891,7 +2895,15 @@ window.__ModuleLoader__.load({
         const entries = listing?.entries ?? []
         if (entries.length === 0) throw new Error('这个压缩包里没有 .hprof 文件')
         if (entries.length === 1) {
-          await extractArchive(selectedPath, entries[0].name, listing.defaultDir)
+          try {
+            await extractArchive(selectedPath, entries[0].name, listing.defaultDir)
+          } catch (cause) {
+            if (String(cause?.message ?? cause).includes('target already exists')) {
+              setArchiveChoice({ path: selectedPath, entries, defaultDir: listing.defaultDir })
+              return
+            }
+            throw cause
+          }
         } else {
           setArchiveChoice({
             path: selectedPath,
@@ -2919,8 +2931,8 @@ window.__ModuleLoader__.load({
       }
 
       async function uploadFile(file) {
-        if (!/\.(hprof|zip)$/i.test(file.name)) {
-          setError('只能上传 .hprof 或 .zip 文件')
+        if (!/\.(hprof|zip|tar\.gz|tgz)$/i.test(file.name)) {
+          setError('只能上传 .hprof、.zip、.tar.gz 或 .tgz 文件')
           return
         }
         setBusy(true)
@@ -2959,11 +2971,11 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function extractSelectedArchive(choice, entry, outDir) {
+      async function extractSelectedArchive(choice, entry, outDir, overwrite) {
         setArchiveBusy(true)
         setError('')
         try {
-          await extractArchive(choice.path, entry, outDir)
+          await extractArchive(choice.path, entry, outDir, overwrite)
           setArchiveChoice(null)
         } catch (cause) {
           setError(String(cause?.message ?? cause))
@@ -3295,7 +3307,7 @@ window.__ModuleLoader__.load({
           h('datalist', { id: 'hprof-recent-files' },
             recentFiles.map((value) => h('option', { key: value, value }))),
           h('input', {
-            ref: uploadInputRef, type: 'file', accept: '.hprof,.zip', style: { display: 'none' },
+            ref: uploadInputRef, type: 'file', accept: '.hprof,.zip,.tar.gz,.tgz', style: { display: 'none' },
             onChange: (event) => {
               const file = event.target.files?.[0]
               event.target.value = ''
@@ -3401,7 +3413,7 @@ window.__ModuleLoader__.load({
             busy: archiveBusy,
             error,
             onCancel: () => { setArchiveChoice(null); setError('') },
-            onExtract: (entry, outDir) => { void extractSelectedArchive(archiveChoice, entry, outDir) },
+            onExtract: (entry, outDir, overwrite) => { void extractSelectedArchive(archiveChoice, entry, outDir, overwrite) },
           }))
     }
 

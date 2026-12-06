@@ -90,7 +90,7 @@ pnpm dsh plugin --profile web add link:D:/src/hprof-explorer/dsh-plugin
 | `hprof_ui(action, ...)` | 扁平、类型化的 UI 操作入口；`showClassPaths`/`showUnreachable` 等高层动作，`action="manifest"` 查看完整目录 |
 | `hprof_open(path)` | 解析并打开 dump，返回 `dump_id`、计数、Top 类、Top Retained |
 | `hprof_classes(query?, sort?, group_by?, ...)` | 类直方图，可按 package / ClassLoader / 父类聚合 |
-| `hprof_instances(class_id, kind?, sort?, ...)` | 某类对象分页；`sort: "depth"` 按强引用深度从深到浅；数组类型用 `kind: 'primitive'` |
+| `hprof_instances(class_id, kind?, sort?, reachable?, ...)` | 某类对象分页；`sort: "depth"` 或 `"retained"`，`reachable: "reachable"|"unreachable"`；数组类型用 `kind: 'primitive'` |
 | `hprof_object(id)` | 对象/类详情：字段、数组、String、retained、支配者 |
 | `hprof_path(id, weak?, all?, exclude_classes?, exclude_fields?)` | 最短 GC Root 路径，或枚举全部简单路径并排除指定类/字段 |
 | `hprof_class_paths(class_id, kind?, weak?, page?, size?)` | 类级 GC Root 路径分组；数组下标归一化为 `[]`，按实例数降序，分页返回并带 holder id |
@@ -104,7 +104,7 @@ pnpm dsh plugin --profile web add link:D:/src/hprof-explorer/dsh-plugin
 | `hprof_references(id, direction?, ...)` | 统一引用查询；`direction: "in"` 入引用，`"out"` 出引用 |
 | `hprof_leaks(class_id?, limit?)` | 自动泄漏嫌疑：最大聚合容器、其他容器路径、native retained、hidden、released wrapper |
 | `hprof_diff(base, other)` | 两份 dump 的类级差分（增长/缩减/新增/消失） |
-| `hprof_report(dump_id?, out_path?)` | 生成 Markdown 报告并写入文件 |
+| `hprof_report(dump_id?, out_path?, format?)` | 生成 Markdown 或 HTML 报告并写入文件 |
 | `hprof_close(dump_id?)` | 结束引擎进程，释放内存 |
 
 结果在渲染时截断到 7000 字符；`class_paths` 分页（默认 10 组/页，最多 10），每组返回紧凑的 `chain` 字符串和最多 5 个 `{id, holderId}` 样本；现在分页会覆盖全部组，不再在 100 组处截断；返回同时带 `totalObjects/reachable/unreachable/groupCount` 和最多 5 个不可达样本。`class_stats` 默认保留前 10 个创建点和前 10 个 holder 分类，完整引用链用 `class_paths` 翻页拿。UI 的类 GC 路径页会显示总数/可达/不可达，并单独列出不可达对象（分页，可点开对象详情）。
@@ -232,14 +232,14 @@ return { total: stats.totalObjects, groups: paths.groups.length }
 路径输入框右边有 **「选择并打开…」**：
 
 - 点击后打开 Host 本机的系统文件选择器；
-- 支持 `.hprof` 和 `.zip`；
+- 支持 `.hprof`、`.zip`、`.tar.gz` 和 `.tgz`；
 - 选中 `.hprof` 直接打开；
 - 选中 `.zip` 时自动扫描包内 `.hprof`：
   - 只有 1 个：自动解压并打开；
   - 有多个：弹出选择框，选一个再解压；
-- 解压目录默认是 ZIP 所在目录，可在弹窗里修改或点「选择目录…」；
-- 同名 `.hprof` 已存在时不会覆盖，会提示换目录；
-- 当前压缩包支持 ZIP；不支持 7z/rar；
+- 解压目录默认是压缩包所在目录，可在弹窗里修改或点「选择目录…」；
+- 同名 `.hprof` 默认不覆盖，可在弹窗里勾选覆盖；
+- 当前支持 ZIP、`.tar.gz`、`.tgz`；不支持 7z/rar；
 - 路径输入框支持浏览器 `datalist` 最近文件；也可以点 **「上传…」** 或把 `.hprof/.zip` 拖进面板，上传到 Host 后打开；
 - 上传文件放在 Host 临时目录，适合浏览器连远程 Host、无法打开本机文件对话框时使用。
 
