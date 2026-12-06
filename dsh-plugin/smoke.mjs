@@ -60,6 +60,22 @@ try {
     size: 10,
   })
   assert.ok(instancesByDepth.items.every((item, index, all) => index === 0 || all[index - 1].depth >= item.depth))
+  const instancesByRetained = await call('hprof_instances', {
+    dump_id: opened.dump_id,
+    class_id: target.id,
+    kind: target.kind,
+    sort: 'retained',
+    size: 10,
+  })
+  assert.ok(instancesByRetained.items.every((item, index, all) => index === 0 || all[index - 1].retained >= item.retained))
+  const reachableInstances = await call('hprof_instances', {
+    dump_id: opened.dump_id,
+    class_id: target.id,
+    kind: target.kind,
+    reachable: 'reachable',
+    size: 100,
+  })
+  assert.ok(reachableInstances.items.every((item) => item.depth >= 0))
   console.log(`instances: ${instances.total} total for ${target.name}`)
 
   const classPaths = await call('hprof_class_paths', {
@@ -134,6 +150,11 @@ try {
   const autoLeaks = await call('hprof_leaks', { dump_id: opened.dump_id, limit: 3 })
   assert.ok(Array.isArray(autoLeaks.suspects) && autoLeaks.suspects.length > 0)
   assert.ok(Array.isArray(autoLeaks.suspects[0].topPaths) && autoLeaks.suspects[0].topPaths.length > 0)
+  const cachedLeaks = await call('hprof_leaks', { dump_id: opened.dump_id, limit: 3 })
+  assert.equal(cachedLeaks.cached, true)
+  assert.equal(cachedLeaks.analyzedAt, autoLeaks.analyzedAt)
+  const refreshedLeaks = await call('hprof_leaks', { dump_id: opened.dump_id, limit: 3, refresh: true })
+  assert.equal(refreshedLeaks.cached, false)
 
   const retainedForSet = await call('hprof_retained', {
     dump_id: opened.dump_id,
@@ -391,6 +412,10 @@ try {
   assert.ok(reportText.includes('report smoke finding'), 'report must contain the finding title')
   assert.ok(reportText.includes(reportFinding.id) || reportText.includes('This note must appear'), 'report must contain finding details')
   fs.rmSync(report.path, { force: true })
+  const htmlReport = await call('hprof_report', { dump_id: opened.dump_id, out_path: reportPath, format: 'html' })
+  assert.ok(htmlReport.path.endsWith('.html'))
+  assert.ok(fs.readFileSync(htmlReport.path, 'utf8').includes('<html'))
+  fs.rmSync(htmlReport.path, { force: true })
   await call('hprof_annotate', { action: 'delete', dump_id: opened.dump_id, id: reportFinding.id })
   console.log(`report: ${report.bytes} bytes, ${report.findings} finding`)
 

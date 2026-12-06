@@ -14,7 +14,9 @@
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createHprofService } from './service.mjs'
 import { createFindingsStore } from './findings.mjs'
@@ -593,6 +595,10 @@ export function createApiHandler(runtime, options = {}) {
         ))
         return
       }
+      if (req.method === 'POST' && route === '/upload') {
+        sendJson(res, 200, await receiveUpload(req))
+        return
+      }
       if (req.method === 'POST' && route === '/pick-directory') {
         const picked = await pickDirectory()
         sendJson(res, 200, picked === null ? { cancelled: true } : { path: picked })
@@ -633,6 +639,7 @@ export function createApiHandler(runtime, options = {}) {
         sendJson(res, 200, await service.dispatch('analyze.report', {
           dump_id: body.dump_id,
           out_path: body.out_path,
+          format: body.format,
         }, {}))
         return
       }
@@ -648,6 +655,13 @@ export function createApiHandler(runtime, options = {}) {
         sendJson(res, 200, await runtime.call(rec, 'retainedSet', {
           ids: Array.isArray(body.ids) ? body.ids : [],
           limit: body.limit,
+        }))
+        return
+      }
+      if (req.method === 'GET' && route === '/leaks-diff') {
+        sendJson(res, 200, await service.dispatch('analyze.leaksDiff', {
+          base: url.searchParams.get('base') ?? undefined,
+          other: url.searchParams.get('other') ?? undefined,
         }))
         return
       }
@@ -716,6 +730,34 @@ async function pickHprofFile() {
   } finally {
     filePickerActive = false
   }
+}
+
+async function receiveUpload(req) {
+  const rawName = String(req.headers['x-hprof-name'] ?? '')
+  let name = ''
+  try {
+    name = path.basename(decodeURIComponent(rawName))
+  } catch {
+    name = path.basename(rawName)
+  }
+  if (!/\.(hprof|zip)$/i.test(name)) throw new Error('upload must be a .hprof or .zip file')
+  const dir = path.join(os.tmpdir(), 'dsh-hprof-uploads')
+  await fs.promises.mkdir(dir, { recursive: true })
+  const target = path.join(dir, `${Date.now()}-${randomUUID().slice(0, 8)}-${name}`)
+  const maxBytes = 2 * 1024 * 1024 * 1024
+  let received = 0
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(target)
+    req.on('data', (chunk) => {
+      received += chunk.length
+      if (received > maxBytes) req.destroy(new Error('upload exceeds 2 GB'))
+    })
+    req.on('error', reject)
+    out.on('error', reject)
+    out.on('finish', resolve)
+    req.pipe(out)
+  })
+  return { path: target, size: received, name }
 }
 
 async function pickDirectory() {
@@ -855,7 +897,7 @@ function paramsFromQuery(searchParams) {
       || key === 'parent' || key === 'offset' || key === 'min_bytes' || key === 'min_retained'
       || key === 'min_length') {
       params[key] = Number(value)
-    } else if (key === 'weak' || key === 'readable' || key === 'all') {
+    } else if (key === 'weak' || key === 'readable' || key === 'all' || key === 'refresh') {
       params[key] = value === '1' || value === 'true'
     } else {
       params[key] = value
@@ -1188,8 +1230,13 @@ export function createToolDefinitions(runtime, options = {}) {
         min_bytes: { type: 'number', description: 'Minimum shallow size in bytes.' },
         sort: {
           type: 'string',
-          enum: ['default', 'depth'],
-          description: 'default keeps heap order; depth sorts by strong-reference depth, deepest first.',
+          enum: ['default', 'depth', 'retained'],
+          description: 'default keeps heap order; depth sorts by strong-reference depth, deepest first; retained sorts by retained bytes.',
+        },
+        reachable: {
+          type: 'string',
+          enum: ['reachable', 'unreachable'],
+          description: 'Optionally keep only reachable objects or only unreachable objects.',
         },
         page: { type: 'number', description: 'Zero-based page (default 0).' },
         size: { type: 'number', description: 'Page size (default 20, max 200).' },
@@ -1201,7 +1248,8 @@ export function createToolDefinitions(runtime, options = {}) {
           kind: args?.kind === 'primitive' ? 'primitive' : 'class',
           id_prefix: asOptionalString(args?.id_prefix),
           min_bytes: args?.min_bytes,
-          sort: args?.sort === 'depth' ? 'depth' : undefined,
+          sort: args?.sort === 'depth' || args?.sort === 'retained' ? args.sort : undefined,
+          reachable: args?.reachable === 'reachable' || args?.reachable === 'unreachable' ? args.reachable : undefined,
           page: clamp(args?.page, 0, 0, 1_000_000),
           size: clamp(args?.size, 20, 1, Math.min(runtime.config.maxPageSize, 200)),
         }, { signal: exec?.signal })
@@ -1443,18 +1491,21 @@ export function createToolDefinitions(runtime, options = {}) {
       name: 'hprof_leaks',
       description:
         'Automatic leak suspects for Android/Java heaps. Ranks classes by the largest aggregated GC-root '
-        + 'container, retained native handles, hidden objects and released wrappers. Use class_id to inspect '
-        + 'one class, or omit it for an automatic top-N analysis. This can take several seconds on a large dump.',
+        + 'container, retained native handles, hidden objects and released wrappers. Results are cached per dump; '
+        + 'set refresh to force a new analysis. Use class_id to inspect one class, or omit it for an automatic '
+        + 'top-N analysis. The first analysis can take several seconds on a large dump.',
       properties: {
         dump_id: DUMP_ID,
         class_id: { type: 'number', description: 'Optional class id; omit for automatic candidates.' },
         limit: { type: 'number', description: 'Maximum suspects (default 3, max 20).' },
+        refresh: { type: 'boolean', description: 'Force a new analysis instead of using the cached result.' },
       },
       async execute(args, exec) {
         const rec = runtime.pickDump(args?.dump_id)
         const result = await runtime.call(rec, 'leakSuspects', {
           class_id: args?.class_id === undefined ? undefined : asId(args.class_id, 'class_id'),
           limit: clamp(args?.limit, 3, 1, 20),
+          refresh: args?.refresh === true,
         }, { signal: exec?.signal })
         return {
           ...result,
@@ -1533,17 +1584,19 @@ export function createToolDefinitions(runtime, options = {}) {
     definition({
       name: 'hprof_report',
       description:
-        'Write a Markdown report for one dump (counts, top classes, top retained objects, plus all current findings) '
+        'Write a Markdown or HTML report for one dump (counts, top classes, top retained objects, plus all current findings) '
         + 'to a file and return its path. Pass out_path to choose the location (relative to the workspace) or omit it '
         + 'for a generated name. Use present to hand the file to the user.',
       properties: {
         dump_id: DUMP_ID,
         out_path: { type: 'string', description: 'Optional output path, relative to the workspace.' },
+        format: { type: 'string', enum: ['markdown', 'html'], description: 'Report format; defaults to markdown.' },
       },
       async execute(args, exec) {
         return service.dispatch('analyze.report', {
           dump_id: args?.dump_id,
           out_path: asOptionalString(args?.out_path),
+          format: args?.format === 'html' ? 'html' : 'markdown',
         }, exec)
       },
     }),

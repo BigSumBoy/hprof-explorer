@@ -38,6 +38,7 @@ try {
 }
 
 let summaryCache = null
+let leakCache = null
 function summary() {
   if (summaryCache === null) summaryCache = idx.summary()
   return summaryCache
@@ -114,6 +115,7 @@ const methods = {
       heap: String(params.heap ?? ''),
       minSize: params.min_bytes === undefined ? '' : String(params.min_bytes),
       sort: params.sort,
+      reachable: params.reachable,
     })
     const requested = params.fields === '*'
       ? ['*']
@@ -331,6 +333,11 @@ const methods = {
 
   leakSuspects(params = {}) {
     const limit = clamp(params.limit, 5, 1, 20)
+    const cacheKey = `${limit}:${params.class_id ?? ''}`
+    if (params.refresh !== true && leakCache !== null && leakCache.key === cacheKey) {
+      return { ...leakCache.value, cached: true }
+    }
+    const startedAt = Date.now()
     const rows = summary().classes
     const chosen = new Map()
     const nativeIds = new Set()
@@ -407,11 +414,21 @@ const methods = {
       })
     }
     suspects.sort((a, b) => b.score - a.score)
-    return {
+    const result = {
       suspects: suspects.slice(0, limit),
       candidatesAnalyzed: candidates.length,
       note: 'Heuristic suspects rank native/finalizer holders and the largest aggregated GC-root container per class.',
     }
+    leakCache = {
+      key: cacheKey,
+      value: {
+        ...result,
+        cached: false,
+        analyzedAt: new Date().toISOString(),
+        tookMs: Date.now() - startedAt,
+      },
+    }
+    return leakCache.value
   },
 
   retainedSet(params = {}) {

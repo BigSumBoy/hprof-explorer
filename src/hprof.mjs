@@ -791,6 +791,7 @@ export class HprofIndex {
     const heapFilter = (filters.heap ?? '').trim().toLowerCase();
     const minSize = Number(filters.minSize) || 0;
     const idFilter = filters.id ?? '';
+    const reachableFilter = filters.reachable ?? '';
     const filtered = [];
     for (const oid of ids) {
       if (!idMatches(oid, idFilter)) continue;
@@ -802,9 +803,12 @@ export class HprofIndex {
       if (minSize && size < minSize) continue;
       const node = this.nodeIndex?.get(oid);
       const depth = node === undefined ? -1 : (this.bfsDist?.[node] ?? -1);
-      filtered.push({ oid, className, heap, size, depth });
+      if (reachableFilter === 'reachable' && depth < 0) continue;
+      if (reachableFilter === 'unreachable' && depth >= 0) continue;
+      filtered.push({ oid, className, heap, size, depth, retained: node === undefined ? 0 : (this.retained?.[node] ?? 0) });
     }
     if (filters.sort === 'depth') filtered.sort((a, b) => b.depth - a.depth);
+    else if (filters.sort === 'retained') filtered.sort((a, b) => b.retained - a.retained);
     const start = page * pageSize;
     const slice = filtered.slice(start, start + pageSize);
     return {
@@ -817,6 +821,7 @@ export class HprofIndex {
         heap: o.heap,
         size: o.size,
         depth: o.depth,
+        retained: o.retained,
       })),
     };
   }

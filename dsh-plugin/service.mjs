@@ -49,10 +49,11 @@ const CAPABILITIES = {
     'paths.object': 'GC-root paths for one object; shortest by default, all/exclude options. params: { id, weak?, all?, exclude_classes?, exclude_fields?, limit?, dump_id? }',
     'paths.class': 'Grouped GC-root paths for one class. params: { class_id, kind?, weak?, page?, size?, dump_id? }',
     'analyze.classStats': 'Aggregate reachability, native state, callsites and roots/holders. params: { class_id, kind?, dump_id? }',
-    'analyze.leaks': 'Automatic leak suspects: native-heavy and large-container classes. params: { class_id?, limit?, dump_id? }',
+    'analyze.leaks': 'Automatic leak suspects: cached per dump. params: { class_id?, limit?, refresh?, dump_id? }',
+    'analyze.leaksDiff': 'Compare cached leak suspects across two dumps. params: { base, other, limit? }',
     'analyze.retainedSet': 'Union of objects dominated by selected object ids. params: { ids, limit?, dump_id? }',
     'analyze.diff': 'Compare two dumps by class. params: { base, other }',
-    'analyze.report': 'Write a Markdown report including findings. params: { dump_id?, out_path? }',
+    'analyze.report': 'Write a Markdown or HTML report including findings. params: { dump_id?, out_path?, format? }',
     'findings.create': 'Attach a finding to a target. params: { dump_id?, target, title, note?, severity?, tags?, author? }',
     'findings.list': 'List findings for a dump, optionally filtered. params: { dump_id?, kind?, target_id? }',
     'findings.update': 'Update one finding. params: { dump_id?, id, title?, note?, severity?, tags? }',
@@ -133,6 +134,46 @@ function compactClassPaths(result, page, size) {
     groups: slice,
     unreachableSamples: (result.unreachableItems ?? []).slice(0, 5),
   }
+}
+
+function renderReportHtml(markdown, report) {
+  const escape = (value) => String(value).replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character])
+  const body = []
+  let inList = false
+  const closeList = () => {
+    if (inList) body.push('</ul>')
+    inList = false
+  }
+  for (const line of String(markdown).split(/\r?\n/)) {
+    if (line.startsWith('### ')) { closeList(); body.push(`<h3>${escape(line.slice(4))}</h3>`); continue }
+    if (line.startsWith('## ')) { closeList(); body.push(`<h2>${escape(line.slice(3))}</h2>`); continue }
+    if (line.startsWith('# ')) { closeList(); body.push(`<h1>${escape(line.slice(2))}</h1>`); continue }
+    if (line.startsWith('- ')) {
+      if (!inList) body.push('<ul>')
+      inList = true
+      body.push(`<li>${escape(line.slice(2))}</li>`)
+      continue
+    }
+    closeList()
+    if (line.trim() !== '') body.push(`<p>${escape(line)}</p>`)
+  }
+  closeList()
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HPROF report</title>
+<style>
+body{max-width:960px;margin:32px auto;padding:0 20px;font:14px/1.6 system-ui,sans-serif;color:#222}
+h1,h2,h3{line-height:1.25} h2{margin-top:28px;border-top:1px solid #ddd;padding-top:16px}
+li{margin:2px 0} p{margin:6px 0;white-space:pre-wrap}
+code{background:#f2f2f2;padding:1px 4px;border-radius:3px}
+</style></head><body>
+<p><small>dump: ${escape(report.path ?? '')}</small></p>
+${body.join('\n')}
+</body></html>
+`
 }
 
 function renderFindings(items) {
@@ -307,6 +348,7 @@ export function createHprofService(runtime, options = {}) {
           id_prefix: params.id_prefix,
           min_bytes: params.min_bytes,
           sort: params.sort,
+          reachable: params.reachable,
         }, exec)
         return withMore(result, page, size)
       },
@@ -391,7 +433,41 @@ export function createHprofService(runtime, options = {}) {
         return call(params.dump_id, 'leakSuspects', {
           class_id: params.class_id === undefined ? undefined : asId(params.class_id, 'class_id'),
           limit: asSize(params.limit, 5, 20),
+          refresh: params.refresh === true,
         }, exec)
+      },
+      async leaksDiff(params = {}, exec) {
+        const base = asDumpId(params.base)
+        const other = asDumpId(params.other)
+        if (base === undefined || other === undefined) throw new Error('base and other dump ids are required')
+        const limit = asSize(params.limit, 20, 20)
+        const [left, right] = await Promise.all([
+          call(base, 'leakSuspects', { limit }, exec),
+          call(other, 'leakSuspects', { limit }, exec),
+        ])
+        const leftMap = new Map((left.suspects ?? []).map((row) => [row.className, row]))
+        const rightMap = new Map((right.suspects ?? []).map((row) => [row.className, row]))
+        const names = new Set([...leftMap.keys(), ...rightMap.keys()])
+        const rows = [...names].map((className) => {
+          const before = leftMap.get(className)
+          const after = rightMap.get(className)
+          return {
+            className,
+            baseScore: before?.score ?? null,
+            otherScore: after?.score ?? null,
+            baseObjects: before?.totalObjects ?? null,
+            otherObjects: after?.totalObjects ?? null,
+            deltaScore: (after?.score ?? 0) - (before?.score ?? 0),
+            deltaObjects: (after?.totalObjects ?? 0) - (before?.totalObjects ?? 0),
+            status: before === undefined ? 'new' : after === undefined ? 'removed' : 'changed',
+          }
+        }).sort((a, b) => Math.abs(b.deltaScore) - Math.abs(a.deltaScore))
+        return {
+          base,
+          other,
+          analyzedAt: new Date().toISOString(),
+          rows,
+        }
       },
       async retainedSet(params = {}, exec) {
         if (!Array.isArray(params.ids) || params.ids.length === 0) throw new Error('ids must be a non-empty array')
@@ -419,12 +495,24 @@ export function createHprofService(runtime, options = {}) {
         )
         const recorded = findings.list({ dump_id: dumpId }).findings
         const original = await fs.readFile(report.path, 'utf8')
-        const next = `${original}${renderFindings(recorded)}`
-        await fs.writeFile(report.path, next, 'utf8')
+        const markdown = `${original}${renderFindings(recorded)}`
+        if (params.format === 'html') {
+          const target = report.path.replace(/\.md$/i, '') + '.html'
+          const html = renderReportHtml(markdown, report)
+          await fs.writeFile(target, html, 'utf8')
+          return {
+            ...report,
+            path: target,
+            format: 'html',
+            bytes: Buffer.byteLength(html),
+            preview: html.slice(0, 1_500),
+          }
+        }
+        await fs.writeFile(report.path, markdown, 'utf8')
         return {
           ...report,
-          bytes: Buffer.byteLength(next),
-          preview: next.slice(0, 1_500),
+          bytes: Buffer.byteLength(markdown),
+          preview: markdown.slice(0, 1_500),
           findings: recorded.length,
         }
       },

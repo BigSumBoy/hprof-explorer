@@ -239,7 +239,9 @@ return { total: stats.totalObjects, groups: paths.groups.length }
   - 有多个：弹出选择框，选一个再解压；
 - 解压目录默认是 ZIP 所在目录，可在弹窗里修改或点「选择目录…」；
 - 同名 `.hprof` 已存在时不会覆盖，会提示换目录；
-- 当前压缩包支持 ZIP；不支持 7z/rar。
+- 当前压缩包支持 ZIP；不支持 7z/rar；
+- 路径输入框支持浏览器 `datalist` 最近文件；也可以点 **「上传…」** 或把 `.hprof/.zip` 拖进面板，上传到 Host 后打开；
+- 上传文件放在 Host 临时目录，适合浏览器连远程 Host、无法打开本机文件对话框时使用。
 
 文件选择器运行在 **Host 机器**上，不是浏览器沙箱：
 
@@ -295,8 +297,8 @@ tab 内布局：
 
 | 方法 | 路径 |
 |---|---|
-| GET | `/dumps`、`/summary`、`/classes`、`/instances`、`/object`、`/path`、`/classpaths`、`/retained`、`/retained-classes`、`/leaks`、`/domtree`、`/strings`、`/roots`、`/referrers`、`/references`、`/diff` |
-| POST | `/open`、`/close`、`/pick-file`、`/pick-directory`、`/archive/list`、`/archive/extract`、`/retained-set`、`/report` |
+| GET | `/dumps`、`/summary`、`/classes`、`/instances`、`/object`、`/path`、`/classpaths`、`/retained`、`/retained-classes`、`/leaks`、`/leaks-diff`、`/domtree`、`/strings`、`/roots`、`/referrers`、`/references`、`/diff` |
+| POST | `/open`、`/close`、`/upload`、`/pick-file`、`/pick-directory`、`/archive/list`、`/archive/extract`、`/retained-set`、`/report` |
 
 ## 开发时重载
 

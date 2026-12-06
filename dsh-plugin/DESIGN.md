@@ -43,7 +43,7 @@ The plugin does not start `src/server.mjs`. The Host owns the lifecycle; the par
 
 ## Service first
 
-`service.mjs` is the source of truth. Its manifest currently exposes 33 operations:
+`service.mjs` is the source of truth. Its manifest currently exposes 34 operations:
 
 ```text
 dump.open/list/close/summary

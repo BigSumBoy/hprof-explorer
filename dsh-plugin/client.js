@@ -160,8 +160,28 @@ window.__ModuleLoader__.load({
 
     /** Last successfully opened dump path, persisted for restart recovery. */
     const LAST_DUMP_KEY = 'hprof.lastDumpPath'
+    const RECENT_FILES_KEY = 'hprof.recentFiles'
     let autoRestoreInFlight = null
     let autoRestoreDone = false
+
+    function readRecentFiles() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(RECENT_FILES_KEY) ?? '[]')
+        return Array.isArray(raw) ? raw.filter((value) => typeof value === 'string').slice(0, 8) : []
+      } catch {
+        return []
+      }
+    }
+
+    function writeRecentFile(file) {
+      try {
+        const next = [file, ...readRecentFiles().filter((value) => value !== file)].slice(0, 8)
+        localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(next))
+        return next
+      } catch {
+        return readRecentFiles()
+      }
+    }
 
     function readLastDumpPath() {
       try {
@@ -707,20 +727,31 @@ window.__ModuleLoader__.load({
     function InstancesTab({ dumpId, classInfo, onObject, onPath, onBack, onSelectRow, onFiltersChange, initialFilters, selectedRowId, initialPage, onViewChange }) {
       const [page, setPage] = useState(initialPage ?? 0)
       const [sort, setSort] = useState('depth')
+      const [reachable, setReachable] = useState('')
+      const [selectedIds, setSelectedIds] = useState(() => new Set())
+      const [setA, setSetA] = useState([])
+      const [setB, setSetB] = useState([])
+      const [setResult, setSetResult] = useState(null)
+      const [selectionNotice, setSelectionNotice] = useState('')
       const { filters, applied, set, key } = useFilters({ idPrefix: '', query: '', heap: '', minBytes: '', ...(initialFilters ?? {}) })
       const firstClassRef = useRef(true)
       const firstFilterRef = useRef(true)
       useEffect(() => {
         if (firstClassRef.current) { firstClassRef.current = false; return }
         setPage(0)
+        setSelectedIds(new Set())
+        setSetA([])
+        setSetB([])
+        setSetResult(null)
       }, [classInfo])
       useEffect(() => {
         if (firstFilterRef.current) { firstFilterRef.current = false; return }
         setPage(0)
       }, [key])
       useEffect(() => { onFiltersChange?.('instances', applied) }, [applied, onFiltersChange])
-      useEffect(() => { onViewChange?.('instances', { page, sort }) }, [page, sort, onViewChange])
+      useEffect(() => { onViewChange?.('instances', { page, sort, reachable }) }, [page, sort, reachable, onViewChange])
       const params = new URLSearchParams({ dump_id: dumpId ?? '', class_id: String(classInfo?.id ?? ''), kind: classInfo?.kind ?? 'class', page: String(page), size: '200', sort })
+      if (reachable !== '') params.set('reachable', reachable)
       if (applied.idPrefix !== '') params.set('id_prefix', applied.idPrefix)
       if (applied.query !== '') params.set('query', applied.query)
       if (applied.heap !== '') params.set('heap', applied.heap)
@@ -730,6 +761,42 @@ window.__ModuleLoader__.load({
       if (result.error !== null) return h('div', { style: S.error }, result.error)
       const items = result.data?.items ?? []
       const total = result.data?.total ?? 0
+      const toggleSelected = (id) => setSelectedIds((current) => {
+        const next = new Set(current)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      })
+      const combine = (operation) => {
+        const left = new Set(setA)
+        const right = new Set(setB)
+        const next = new Set()
+        if (operation === 'union') { for (const id of left) next.add(id); for (const id of right) next.add(id) }
+        if (operation === 'intersect') { for (const id of left) if (right.has(id)) next.add(id) }
+        if (operation === 'minus') { for (const id of left) if (!right.has(id)) next.add(id) }
+        setSelectedIds(next)
+        setSelectionNotice(`A${operation === 'union' ? '∪B' : operation === 'intersect' ? '∩B' : '−B'} = ${next.size} 个对象`)
+      }
+      async function copySelected() {
+        const text = [...selectedIds].join('\n')
+        try {
+          await navigator.clipboard.writeText(text)
+          setSelectionNotice(`已复制 ${selectedIds.size} 个对象 ID`)
+        } catch {
+          setSelectionNotice('剪贴板不可用')
+        }
+      }
+      async function computeSelectedRetainedSet() {
+        setSelectionNotice('')
+        try {
+          setSetResult(await api('/retained-set', {
+            method: 'POST',
+            body: { dump_id: dumpId, ids: [...selectedIds] },
+          }))
+        } catch (cause) {
+          setSelectionNotice(String(cause?.message ?? cause))
+        }
+      }
       return h('div', null,
         h('div', { style: S.row },
           h(Btn, { onClick: onBack }, '← 返回'),
@@ -740,13 +807,54 @@ window.__ModuleLoader__.load({
             onChange: (event) => { setPage(0); setSort(event.target.value) },
           },
             h('option', { value: 'depth' }, '引用深度（深→浅）'),
-            h('option', { value: 'default' }, '堆顺序'))),
+            h('option', { value: 'retained' }, 'Retained（大→小）'),
+            h('option', { value: 'default' }, '堆顺序')),
+          h('select', {
+            className: 'hp-select', style: S.select, value: reachable,
+            onChange: (event) => { setPage(0); setReachable(event.target.value) },
+          },
+            h('option', { value: '' }, '全部对象'),
+            h('option', { value: 'reachable' }, '仅可达'),
+            h('option', { value: 'unreachable' }, '仅不可达'))),
+        h('div', { style: { ...S.row, marginTop: 6 } },
+          h('span', { style: S.hint }, `已选 ${selectedIds.size}`),
+          h(Btn, { onClick: () => setSelectedIds(new Set(items.map((item) => item.id))) }, '选中本页'),
+          h(Btn, { onClick: () => setSelectedIds(new Set()) }, '清空选择'),
+          h(Btn, { onClick: () => setSetA([...selectedIds]), disabled: selectedIds.size === 0 }, `存为 A (${setA.length})`),
+          h(Btn, { onClick: () => setSetB([...selectedIds]), disabled: selectedIds.size === 0 }, `存为 B (${setB.length})`),
+          h(Btn, { onClick: () => combine('union'), disabled: setA.length === 0 || setB.length === 0 }, 'A∪B'),
+          h(Btn, { onClick: () => combine('intersect'), disabled: setA.length === 0 || setB.length === 0 }, 'A∩B'),
+          h(Btn, { onClick: () => combine('minus'), disabled: setA.length === 0 || setB.length === 0 }, 'A−B'),
+          h(Btn, { onClick: () => { void copySelected() }, disabled: selectedIds.size === 0 }, '复制 ID'),
+          h(Btn, { onClick: () => { void computeSelectedRetainedSet() }, disabled: selectedIds.size === 0 }, 'Retained Set')),
+        selectionNotice === '' ? null : h('div', { style: S.hint }, selectionNotice),
+        setResult === null ? null : h(Section, { title: `Retained Set · ${setResult.totalObjects} 个对象 · ${formatBytes(setResult.shallow)}` },
+          h('div', { style: S.row },
+            h('span', { style: S.hint }, `请求 ${setResult.requested}，找到 ${setResult.found}，${setResult.truncated ? '已截断' : '完整'}`),
+            h(Btn, { onClick: () => setSetResult(null) }, '关闭结果')),
+          h(Table, {
+            columns: [
+              { key: 'className', title: '类', render: (row) => h('span', { style: S.mono }, row.className) },
+              { key: 'count', title: '对象数', align: 'right' },
+              { key: 'retained', title: 'Retained', align: 'right', render: (row) => formatBytes(row.retained) },
+            ],
+            rows: setResult.classes ?? [],
+            empty: '没有对象',
+          })),
         h(Section, { title: '对象' }, h(Table, {
           columns: [
+            {
+              key: '__selected', title: '', render: (row) => h('input', {
+                type: 'checkbox', checked: selectedIds.has(row.id),
+                onClick: (event) => event.stopPropagation(),
+                onChange: () => toggleSelected(row.id),
+              }),
+            },
             { key: 'id', title: '对象', render: (row) => h('span', { style: S.mono }, hexId(row.id)) },
             { key: 'className', title: '类' },
             { key: 'heap', title: '堆' },
             { key: 'depth', title: '引用深度', align: 'right', render: (row) => row.depth >= 0 ? row.depth : '—' },
+            { key: 'retained', title: 'Retained', align: 'right', render: (row) => formatBytes(row.retained) },
             { key: 'size', title: 'Shallow', align: 'right', render: (row) => formatBytes(row.size) },
           ],
           filters: [
@@ -908,6 +1016,7 @@ window.__ModuleLoader__.load({
       const [allPaths, setAllPaths] = useState(false)
       const [excludeClasses, setExcludeClasses] = useState('')
       const [excludeFields, setExcludeFields] = useState('')
+      const [compareIndex, setCompareIndex] = useState(null)
       const query = new URLSearchParams({
         dump_id: dumpId ?? '',
         id: String(objectId ?? ''),
@@ -919,11 +1028,38 @@ window.__ModuleLoader__.load({
       const result = useFetch(dumpId && objectId !== null
         ? `${API}/path?${query}`
         : null, { cache: true })
+      if (objectId === null) return h('div', { style: S.muted }, '从对象列表或实例列表点击「GC 路径」选择对象。')
       if (result.error !== null) return h('div', { style: S.error }, result.error)
       const data = result.data
       const paths = data?.paths?.length > 0
         ? data.paths
         : (data?.found === true ? [{ path: data.path, distance: data.distance }] : [])
+      const lineFor = (step, index) => `${index === 0 ? '' : '↳ '}${step.className}${step.id === 0 ? '' : ` @ ${hexId(step.id)}`}${step.via ? `  —(${step.via})→` : ''}`
+      const textFor = (item) => (item.path ?? []).map(lineFor).join('\n')
+      async function copyText(text) {
+        try {
+          await navigator.clipboard.writeText(text)
+        } catch {
+          // The browser may deny clipboard access outside a secure context.
+        }
+      }
+      function exportPaths() {
+        const body = paths.map((item, index) => `## 路径 ${index + 1} · ${item.distance} 跳\n\n\`\`\`\n${textFor(item)}\n\`\`\``).join('\n\n')
+        const blob = new Blob([`# HPROF GC 路径 ${hexId(objectId)}\n\n${body}\n`], { type: 'text/markdown' })
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = `hprof-path-${hexId(objectId)}.md`
+        anchor.click()
+        URL.revokeObjectURL(url)
+      }
+      const commonPrefix = (left, right) => {
+        const a = left.path ?? []
+        const b = right.path ?? []
+        let count = 0
+        while (count < a.length && count < b.length && a[count].id === b[count].id) count++
+        return count
+      }
       return h('div', null,
         h('div', { style: S.row },
           h(Btn, { onClick: onBack }, '← 返回'),
@@ -933,7 +1069,9 @@ window.__ModuleLoader__.load({
             '包含弱引用'),
           h('label', { style: { ...S.muted, display: 'flex', gap: 4, alignItems: 'center' } },
             h('input', { type: 'checkbox', checked: allPaths, onChange: (event) => setAllPaths(event.target.checked) }),
-            '全部路径')),
+            '全部路径'),
+          h(Btn, { onClick: () => { void copyText(paths.map(textFor).join('\n\n')) }, disabled: paths.length === 0 }, '复制全部'),
+          h(Btn, { onClick: exportPaths, disabled: paths.length === 0 }, '导出 Markdown')),
         h('div', { style: S.row },
           h('input', {
             className: 'hp-input', style: { ...S.input, minWidth: 180 }, value: excludeClasses,
@@ -952,19 +1090,32 @@ window.__ModuleLoader__.load({
           : data.found === false
             ? h('div', { style: S.muted }, '在强引用视图中不可达（可尝试包含弱引用，或移除排除条件）')
             : h('div', null,
+              compareIndex !== null && paths.length > 1
+                ? h(Section, { title: `路径对比 · 基准路径 ${compareIndex + 1}` },
+                  paths.map((item, index) => index === compareIndex ? null : h('div', {
+                    key: `compare-${index}`, style: { ...S.hint, padding: '2px 0' },
+                  }, `路径 ${index + 1}：共同前缀 ${commonPrefix(paths[compareIndex], item)} 跳 · 长度 ${item.distance} 跳`)))
+                : null,
               h('div', { style: S.hint }, `距离 ${paths[0]?.distance ?? data.distance} 跳`),
               paths.map((item, pathIndex) => h(Section, {
                 key: pathIndex,
                 title: `路径 ${pathIndex + 1} · ${item.distance} 跳`,
-              }, h('div', { style: S.chain }, (item.path ?? []).map((step, index) => h('div', {
-                key: `${step.id}-${index}`, style: S.chainLine,
-              }, `${index === 0 ? '' : '↳ '}${step.className}${step.id === 0 ? '' : ` @ ${hexId(step.id)}`}${step.via ? `  —(${step.via})→` : ''}`)))))))
+              },
+                h('div', { style: { ...S.row, marginBottom: 4 } },
+                  h(Btn, { onClick: () => { void copyText(textFor(item)) } }, '复制'),
+                  h(Btn, {
+                    onClick: () => setCompareIndex((current) => current === pathIndex ? null : pathIndex),
+                  }, compareIndex === pathIndex ? '取消对比' : '设为对比')),
+                h('div', { style: S.chain }, (item.path ?? []).map((step, index) => h('div', {
+                  key: `${step.id}-${index}`, style: S.chainLine,
+                }, lineFor(step, index))))))))
     }
 
     function ClassPathsTab({ dumpId, classInfo, onBack, onObject, treeCommand, onTreeChange, weakRequest, onStateChange }) {
       const PAGE_SIZE = 10
       const UNREACHABLE_SIZE = 50
       const [weak, setWeak] = useState(false)
+      const [allGroups, setAllGroups] = useState(false)
       const [mode, setMode] = useState('tree')
       const [highlightKey, setHighlightKey] = useState(null)
       const [highlightCount, setHighlightCount] = useState(0)
@@ -976,8 +1127,9 @@ window.__ModuleLoader__.load({
         if (weakRequest === null || weakRequest === undefined) return
         if (typeof weakRequest.weak === 'boolean') setWeak(weakRequest.weak)
       }, [weakRequest])
+      const pageSize = allGroups ? 100 : PAGE_SIZE
       const result = useFetch(dumpId && classInfo
-        ? `${API}/classpaths?dump_id=${encodeURIComponent(dumpId)}&class_id=${classInfo.id}&kind=${classInfo.kind ?? 'class'}&page=${page}&size=${PAGE_SIZE}${weak ? '&weak=1' : ''}`
+        ? `${API}/classpaths?dump_id=${encodeURIComponent(dumpId)}&class_id=${classInfo.id}&kind=${classInfo.kind ?? 'class'}&page=${page}&size=${pageSize}${weak ? '&weak=1' : ''}`
         : null, { cache: true })
       const data = result.data
       useEffect(() => {
@@ -1095,7 +1247,10 @@ window.__ModuleLoader__.load({
             ? h('span', { className: 'hp-highlight-legend', title: '自动高亮当前页按完整路径分组后实例最多的单条 GC 路径' },
               h('span', { className: 'hp-highlight-swatch', 'aria-hidden': true }),
               `当前页最大单链 ${highlightCount} 个`)
-            : null),
+            : null,
+          h(Btn, {
+            onClick: () => { setAllGroups((value) => !value); setPage(0) },
+          }, allGroups ? '分页显示' : '全部路径组')),
         data === null
           ? h('div', { style: S.muted }, '加载中…')
           : h('div', null,
@@ -1211,6 +1366,25 @@ window.__ModuleLoader__.load({
     function DiffTab({ dumps, initialBase, initialOther }) {
       const [base, setBase] = useState(initialBase ?? '')
       const [other, setOther] = useState(initialOther ?? '')
+      const [leakDiff, setLeakDiff] = useState(null)
+      const [leakLoading, setLeakLoading] = useState(false)
+      const [leakError, setLeakError] = useState('')
+      useEffect(() => {
+        setLeakDiff(null)
+        setLeakError('')
+      }, [base, other])
+      async function compareLeaks() {
+        if (base === '' || other === '' || base === other) return
+        setLeakLoading(true)
+        setLeakError('')
+        try {
+          setLeakDiff(await api(`/leaks-diff?base=${encodeURIComponent(base)}&other=${encodeURIComponent(other)}`))
+        } catch (cause) {
+          setLeakError(String(cause?.message ?? cause))
+        } finally {
+          setLeakLoading(false)
+        }
+      }
       useEffect(() => {
         if (base === '' && dumps.length > 0) setBase(dumps[0].dump_id)
         if (other === '' && dumps.length > 1) setOther(dumps[1].dump_id)
@@ -1225,7 +1399,21 @@ window.__ModuleLoader__.load({
             dumps.map((dump) => h('option', { key: dump.dump_id, value: dump.dump_id }, dump.dump_id))),
           h('span', { style: S.muted }, '对比'),
           h('select', { className: 'hp-select', style: S.select, value: other, onChange: (event) => setOther(event.target.value) },
-            dumps.map((dump) => h('option', { key: dump.dump_id, value: dump.dump_id }, dump.dump_id)))),
+            dumps.map((dump) => h('option', { key: dump.dump_id, value: dump.dump_id }, dump.dump_id))),
+          h(Btn, { onClick: () => { void compareLeaks() }, disabled: leakLoading || base === other }, leakLoading ? '分析中…' : '泄漏对比')),
+        leakError === '' ? null : h('div', { style: S.error }, leakError),
+        leakDiff === null ? null : h(Section, { title: '泄漏嫌疑变化' }, h(Table, {
+          columns: [
+            { key: 'className', title: '类', render: (row) => h('span', { style: S.mono }, row.className) },
+            { key: 'status', title: '状态', render: (row) => row.status },
+            { key: 'baseScore', title: '基线 score', align: 'right', render: (row) => row.baseScore ?? '—' },
+            { key: 'otherScore', title: '对比 score', align: 'right', render: (row) => row.otherScore ?? '—' },
+            { key: 'deltaScore', title: 'Δ score', align: 'right', render: (row) => row.deltaScore > 0 ? `+${row.deltaScore}` : row.deltaScore },
+            { key: 'deltaObjects', title: 'Δ 对象', align: 'right', render: (row) => row.deltaObjects > 0 ? `+${row.deltaObjects}` : row.deltaObjects },
+          ],
+          rows: leakDiff.rows ?? [],
+          empty: '没有变化',
+        })),
         result.error !== null ? h('div', { style: S.error }, result.error) : null,
         result.data === null
           ? h('div', { style: S.muted }, '选择两个 dump 后显示差分')
@@ -1813,7 +2001,7 @@ window.__ModuleLoader__.load({
 
     function LeaksTab({ dumpId, onClass, onClassPaths }) {
       const [nonce, setNonce] = useState(0)
-      const result = useFetch(dumpId ? `${API}/leaks?dump_id=${encodeURIComponent(dumpId)}&limit=8&_=${nonce}` : null, { cache: true })
+      const result = useFetch(dumpId ? `${API}/leaks?dump_id=${encodeURIComponent(dumpId)}&limit=8&_=${nonce}${nonce > 0 ? '&refresh=1' : ''}` : null, { cache: true })
       if (result.error !== null) return h('div', { style: S.error }, result.error)
       const data = result.data
       const suspects = data?.suspects ?? []
@@ -1821,7 +2009,9 @@ window.__ModuleLoader__.load({
         h('div', { style: S.row },
           h(Btn, { onClick: () => setNonce((value) => value + 1), disabled: result.loading }, result.loading ? '分析中…' : '重新分析'),
           h('span', { style: S.hint },
-            '按最大聚合根容器、native retained、hidden 和 released wrapper 排序；分析可能需几秒。')),
+            data?.analyzedAt === undefined
+              ? '按最大聚合根容器、native retained、hidden 和 released wrapper 排序；分析可能需几秒。'
+              : `分析于 ${new Date(data.analyzedAt).toLocaleString()} · ${data.tookMs ?? 0} ms · ${data.cached === true ? '缓存命中' : '新分析'}`)),
         data === null
           ? h('div', { style: S.muted }, '自动分析中…')
           : suspects.length === 0
@@ -1889,6 +2079,7 @@ window.__ModuleLoader__.load({
       const [targetField, setTargetField] = useState('')
       const [editingId, setEditingId] = useState(null)
       const [editTitle, setEditTitle] = useState('')
+      const importInputRef = useRef(null)
       const [editNote, setEditNote] = useState('')
       const [editSeverity, setEditSeverity] = useState('info')
       const [editTags, setEditTags] = useState('')
@@ -2025,6 +2216,42 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function exportFindings() {
+        const blob = new Blob([JSON.stringify({ dump_id: dumpId, findings: items }, null, 2)], { type: 'application/json' })
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = `hprof-findings-${dumpId}.json`
+        anchor.click()
+        URL.revokeObjectURL(url)
+      }
+
+      async function importFindings(file) {
+        setError('')
+        try {
+          const parsed = JSON.parse(await file.text())
+          const imported = Array.isArray(parsed) ? parsed : parsed?.findings
+          if (!Array.isArray(imported)) throw new Error('JSON 必须是 findings 数组或 { findings: [] }')
+          for (const finding of imported) {
+            await api('/findings', {
+              method: 'POST',
+              body: {
+                dump_id: dumpId,
+                target: finding.target,
+                title: finding.title,
+                note: finding.note ?? '',
+                severity: finding.severity ?? 'info',
+                author: finding.author ?? 'imported',
+                tags: Array.isArray(finding.tags) ? finding.tags : [],
+              },
+            })
+          }
+          await load()
+        } catch (cause) {
+          setError(String(cause?.message ?? cause))
+        }
+      }
+
       const visibleItems = items.filter((finding) => {
         if (filterSeverity !== 'all' && finding.severity !== filterSeverity) return false
         const needle = filterText.trim().toLowerCase()
@@ -2057,6 +2284,16 @@ window.__ModuleLoader__.load({
               placeholder: '搜索 title/tag/note',
               onChange: (event) => setFilterText(event.target.value),
             }),
+            h('input', {
+              ref: importInputRef, type: 'file', accept: 'application/json,.json', style: { display: 'none' },
+              onChange: (event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (file !== undefined) void importFindings(file)
+              },
+            }),
+            h(Btn, { ghost: true, onClick: exportFindings, disabled: items.length === 0 }, '导出'),
+            h(Btn, { ghost: true, onClick: () => importInputRef.current?.click() }, '导入'),
             h(Btn, { ghost: true, onClick: () => { void load() } }, '刷新')),
         },
           h('div', { style: { ...S.row, alignItems: 'flex-start' } },
@@ -2264,7 +2501,10 @@ window.__ModuleLoader__.load({
         return stored === '' ? null : { path: stored, dumpId: null }
       })
       const [pathInput, setPathInput] = useState('')
+      const [recentFiles, setRecentFiles] = useState(() => readRecentFiles())
       const [busy, setBusy] = useState(false)
+      const [uploadProgress, setUploadProgress] = useState(null)
+      const uploadInputRef = useRef(null)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       useEffect(() => {
@@ -2640,34 +2880,81 @@ window.__ModuleLoader__.load({
         await openDump(result.path)
       }
 
+      async function processSelectedPath(selectedPath) {
+        setPathInput(selectedPath)
+        setRecentFiles(writeRecentFile(selectedPath))
+        if (!/\.zip$/i.test(selectedPath)) {
+          await openDump(selectedPath)
+          return
+        }
+        const listing = await api('/archive/list', { method: 'POST', body: { path: selectedPath } })
+        const entries = listing?.entries ?? []
+        if (entries.length === 0) throw new Error('这个压缩包里没有 .hprof 文件')
+        if (entries.length === 1) {
+          await extractArchive(selectedPath, entries[0].name, listing.defaultDir)
+        } else {
+          setArchiveChoice({
+            path: selectedPath,
+            entries,
+            defaultDir: listing.defaultDir,
+          })
+        }
+      }
+
       async function pickAndOpen() {
         if (busy) return
         setBusy(true)
+        setUploadProgress(null)
         setError('')
         setNotice('')
         try {
           const picked = await api('/pick-file', { method: 'POST', body: {} })
           if (picked?.path === undefined) return
-          setPathInput(picked.path)
-          if (!/\.zip$/i.test(picked.path)) {
-            await openDump(picked.path)
-            return
-          }
-          const listing = await api('/archive/list', { method: 'POST', body: { path: picked.path } })
-          const entries = listing?.entries ?? []
-          if (entries.length === 0) throw new Error('这个压缩包里没有 .hprof 文件')
-          if (entries.length === 1) {
-            await extractArchive(picked.path, entries[0].name, listing.defaultDir)
-          } else {
-            setArchiveChoice({
-              path: picked.path,
-              entries,
-              defaultDir: listing.defaultDir,
-            })
-          }
+          await processSelectedPath(picked.path)
         } catch (cause) {
           setError(String(cause?.message ?? cause))
         } finally {
+          setBusy(false)
+        }
+      }
+
+      async function uploadFile(file) {
+        if (!/\.(hprof|zip)$/i.test(file.name)) {
+          setError('只能上传 .hprof 或 .zip 文件')
+          return
+        }
+        setBusy(true)
+        setUploadProgress(0)
+        setError('')
+        setNotice('')
+        try {
+          const uploaded = await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest()
+            xhr.open('POST', `${API}/upload`)
+            xhr.setRequestHeader('content-type', 'application/octet-stream')
+            xhr.setRequestHeader('x-hprof-name', encodeURIComponent(file.name))
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable) setUploadProgress(Math.round((event.loaded / event.total) * 100))
+            }
+            xhr.onerror = () => reject(new Error('上传失败'))
+            xhr.onload = () => {
+              let body = null
+              try {
+                body = JSON.parse(xhr.responseText)
+              } catch {
+                body = null
+              }
+              if (xhr.status < 200 || xhr.status >= 300) reject(new Error(body?.error ?? `上传失败（${xhr.status}）`))
+              else resolve(body)
+            }
+            xhr.send(file)
+          })
+          setUploadProgress(100)
+          await processSelectedPath(uploaded.path)
+        } catch (cause) {
+          setError(String(cause?.message ?? cause))
+        } finally {
+          setUploadProgress(null)
           setBusy(false)
         }
       }
@@ -2699,6 +2986,7 @@ window.__ModuleLoader__.load({
           clearDetailCache()
           const openedPath = typeof opened.file === 'string' && opened.file !== '' ? opened.file : target
           writeLastDumpPath(openedPath)
+          setRecentFiles(writeRecentFile(openedPath))
           setLastDump({ path: openedPath, dumpId: opened.dump_id })
           await refresh()
           setDumpId(opened.dump_id)
@@ -2742,14 +3030,14 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function writeReport() {
+      async function writeReport(format = 'markdown') {
         if (activeDumpId === null) return
         setBusy(true)
         setError('')
         setNotice('')
         try {
-          const report = await api('/report', { method: 'POST', body: { dump_id: activeDumpId } })
-          setNotice(`报告已写入 ${report.path}`)
+          const report = await api('/report', { method: 'POST', body: { dump_id: activeDumpId, format } })
+          setNotice(`${format === 'html' ? 'HTML 报告' : '报告'}已写入 ${report.path}`)
         } catch (cause) {
           setError(String(cause?.message ?? cause))
         } finally {
@@ -2857,7 +3145,7 @@ window.__ModuleLoader__.load({
         || tab === 'classpaths' || tab === 'referrers'
       const tabs = [
         ['overview', '概览'], ['classes', '类'], ['retained', 'Retained'], ['leaks', '泄漏嫌疑'],
-        ['strings', '字符串'], ['roots', 'Roots'], ['domtree', '支配树'],
+        ['path', '路径'], ['strings', '字符串'], ['roots', 'Roots'], ['domtree', '支配树'],
         ['findings', '发现'], ['diff', '差分'],
       ]
       const tabMountKey = `${tab}-${mountNonce}`
@@ -2956,7 +3244,15 @@ window.__ModuleLoader__.load({
       })
       else if (tab === 'diff') body = h(DiffTab, { dumps, initialBase: dumps[0]?.dump_id, initialOther: dumps[1]?.dump_id })
 
-      return h('div', { style: { height: '100%', minHeight: 360, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
+      return h('div', {
+        style: { height: '100%', minHeight: 360, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+        onDragOver: (event) => event.preventDefault(),
+        onDrop: (event) => {
+          event.preventDefault()
+          const file = event.dataTransfer.files?.[0]
+          if (file !== undefined) void uploadFile(file)
+        },
+      },
         h('div', { className: 'hp-header', style: S.header },
           onCloseWorkspace === undefined ? null : h(Btn, { onClick: onCloseWorkspace, ghost: true }, '← 对话'),
           h('span', { className: 'hp-region-label' },
@@ -2991,20 +3287,33 @@ window.__ModuleLoader__.load({
             dumps.map((dump) => h('option', { key: dump.dump_id, value: dump.dump_id },
               `${String(dump.file ?? '').split(/[\\/]/).pop()} · ${formatBytes(dump.file_size_bytes)} · ${dump.dump_id}`))),
           h('input', {
-            className: 'hp-input',
+            className: 'hp-input', list: 'hprof-recent-files',
             style: S.input, value: pathInput, placeholder: 'hprof 绝对路径（例如 D:\\dump\\a.hprof）',
             onChange: (event) => setPathInput(event.target.value),
             onKeyDown: (event) => { if (event.key === 'Enter') void openDump() },
           }),
+          h('datalist', { id: 'hprof-recent-files' },
+            recentFiles.map((value) => h('option', { key: value, value }))),
+          h('input', {
+            ref: uploadInputRef, type: 'file', accept: '.hprof,.zip', style: { display: 'none' },
+            onChange: (event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file !== undefined) void uploadFile(file)
+            },
+          }),
+          h(Btn, { onClick: () => uploadInputRef.current?.click(), disabled: busy }, '上传…'),
           h(Btn, { onClick: () => { void pickAndOpen() }, disabled: busy }, '选择并打开…'),
-          h(Btn, { primary: true, onClick: () => { void openDump() }, disabled: busy }, busy ? '处理中…' : '打开'),
+          h(Btn, { primary: true, onClick: () => { void openDump() }, disabled: busy },
+            uploadProgress !== null ? `上传 ${uploadProgress}%` : busy ? '处理中…' : '打开'),
           h('span', { style: { flex: '1 1 24px' } }),
           h(Btn, { onClick: () => { void refresh() }, disabled: busy }, '刷新'),
           h(Btn, { danger: true, onClick: closeDump, disabled: busy || activeDumpId === null }, '关闭 dump'),
-          h(Btn, { onClick: writeReport, disabled: busy || activeDumpId === null }, '报告')),
+          h(Btn, { onClick: () => { void writeReport() }, disabled: busy || activeDumpId === null }, '报告'),
+          h(Btn, { onClick: () => { void writeReport('html') }, disabled: busy || activeDumpId === null }, 'HTML 报告')),
         h('div', { className: 'hp-tabs', style: S.tabs }, tabs.map(([key, label]) => h('button', {
           key, type: 'button',
-          className: (drillDown ? key === 'classes' : tab === key) ? 'hp-tab hp-tab-active' : 'hp-tab',
+          className: (drillDown ? (tab === 'path' ? key === 'path' : key === 'classes') : tab === key) ? 'hp-tab hp-tab-active' : 'hp-tab',
           onClick: () => {
             setTab(key)
             setRowSelection(null)
@@ -3017,7 +3326,7 @@ window.__ModuleLoader__.load({
             if (key === 'findings') return
             setClassInfo(null)
             closeDrawer()
-            setPathObjectId(null)
+            if (key !== 'path') setPathObjectId(null)
             setReferrersObjectId(null)
             if (key === 'domtree') setDomRoot(0)
           },
