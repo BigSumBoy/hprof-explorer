@@ -867,10 +867,20 @@ window.__ModuleLoader__.load({
           onRowClick: (row) => onObject(row.id),
           onRowSelect: (row) => onSelectRow?.('instances', row),
           selectedRowId,
-          rowActions: (row) => h('button', {
-            type: 'button', className: 'hp-action',
-            onClick: (event) => { event.stopPropagation(); onPath(row.id) },
-          }, 'GC 路径'),
+          rowActions: (row) => h('div', { style: { ...S.row, gap: 4, justifyContent: 'flex-end' } },
+            h('button', {
+              type: 'button', className: 'hp-action',
+              onClick: (event) => { event.stopPropagation(); onPath(row.id) },
+            }, 'GC 路径'),
+            h('button', {
+              type: 'button', className: 'hp-action hp-action-quiet',
+              onClick: (event) => {
+                event.stopPropagation()
+                void navigator.clipboard?.writeText(hexId(row.id))
+                  .then(() => setSelectionNotice(`已复制 ${hexId(row.id)}`))
+                  .catch(() => setSelectionNotice('剪贴板不可用'))
+              },
+            }, '复制 ID')),
           empty: '没有对象',
         })),
         h('div', { style: { ...S.row, marginTop: 8 } },
@@ -2507,8 +2517,18 @@ window.__ModuleLoader__.load({
       const [pathInput, setPathInput] = useState('')
       const [recentFiles, setRecentFiles] = useState(() => readRecentFiles())
       const [busy, setBusy] = useState(false)
+      const [busySeconds, setBusySeconds] = useState(0)
       const [uploadProgress, setUploadProgress] = useState(null)
       const uploadInputRef = useRef(null)
+      useEffect(() => {
+        if (!busy) {
+          setBusySeconds(0)
+          return
+        }
+        const started = Date.now()
+        const timer = setInterval(() => setBusySeconds(Math.floor((Date.now() - started) / 1000)), 1_000)
+        return () => clearInterval(timer)
+      }, [busy])
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       useEffect(() => {
@@ -3317,7 +3337,7 @@ window.__ModuleLoader__.load({
           h(Btn, { onClick: () => uploadInputRef.current?.click(), disabled: busy }, '上传…'),
           h(Btn, { onClick: () => { void pickAndOpen() }, disabled: busy }, '选择并打开…'),
           h(Btn, { primary: true, onClick: () => { void openDump() }, disabled: busy },
-            uploadProgress !== null ? `上传 ${uploadProgress}%` : busy ? '处理中…' : '打开'),
+            uploadProgress !== null ? `上传 ${uploadProgress}%` : busy ? `处理中… ${busySeconds}s` : '打开'),
           h('span', { style: { flex: '1 1 24px' } }),
           h(Btn, { onClick: () => { void refresh() }, disabled: busy }, '刷新'),
           h(Btn, { danger: true, onClick: closeDump, disabled: busy || activeDumpId === null }, '关闭 dump'),
